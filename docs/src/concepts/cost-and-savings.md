@@ -79,6 +79,8 @@ It is published as `savings.provider_reported_usd` and in the reconciliation vie
 
 A streaming OpenAI Chat Completions request returns **no usage object** unless it sets `stream_options.include_usage`. This holds for the OpenAI API, vLLM, SGLang, and the Dynamo frontend. The Responses API reports usage on `response.completed` unasked. Anthropic always reports usage, but it splits it: input and cache-read counts arrive on `message_start`, and output tokens on the final `message_delta`. A client that reads only the delta records zero input and no cache reads.
 
+Some gateways report the input side late. Hunyuan on Tencent TokenHub (read 2026-11-27) states zeros on `message_start` and puts the input and cache-read counts on the final `message_delta`. The decoder takes an input side from either frame. A frame of zeros reports nothing, so a later count can supply or correct an earlier one and never erase it.
+
 Unaccounted calls are the worst failure here, because they are silent. They fold in as zero tokens for zero dollars, which looks the same as a saving. The dashboard would look its best exactly when its instrumentation is broken. Roundhouse has two defenses, and it needs both:
 
 - **Ask for usage.** `WireProtocol::enforce_usage_reporting` runs on every outbound body. It adds `stream_options.include_usage` to a streaming Chat Completions request, only adds, and never overrides a field that the caller set. A silent disagreement with a request is worse than an unaccounted call. Both shipped dialects (Responses and Messages) report usage unasked, so the function changes nothing for them. The catalog refuses `openai_chat_completions` at boot, because this build has no client for it. The guard exists for the dialect that Dynamo and vLLM speak.

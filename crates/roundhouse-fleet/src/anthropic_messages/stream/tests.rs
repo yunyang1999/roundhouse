@@ -192,6 +192,64 @@ fn a_stream_with_no_reported_input_is_unaccounted_rather_than_free() {
     );
 }
 
+/// **An input side that arrives only on the final `message_delta` is still a
+/// provider report.**
+///
+/// Tencent TokenHub's Hunyuan models (`hy4`, `hy4-flash`, captured
+/// 2026-11-27 on `/v1/messages`) send a `message_start` whose counts are all
+/// stated zeros, and put the input count and the cache read on the final
+/// `message_delta` beside the output count. The frames below have that
+/// shape. Dropping the late input side made every Hunyuan turn fall back to
+/// the engine's estimate: the prompt was booked at the byte tokenizer's
+/// count with zero cache reads, on a turn where the provider had reported
+/// an 11 008-token read.
+#[test]
+fn an_input_side_reported_only_on_the_final_message_delta_is_accounted() {
+    const ZERO_START: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"type":"message","id":"msg_1","#,
+        r#""role":"assistant","model":"hy4-flash","content":[],"stop_reason":null,"#,
+        r#""stop_sequence":null,"usage":{"cache_creation":{"ephemeral_5m_input_tokens":0,"#,
+        r#""ephemeral_1h_input_tokens":0},"cache_creation_input_tokens":0,"#,
+        r#""cache_read_input_tokens":0,"input_tokens":0,"output_tokens":0,"#,
+        r#""output_tokens_details":{"thinking_tokens":0},"service_tier":"standard"}}}"#,
+        "\n\n"
+    );
+    const LATE_USAGE: &str = concat!(
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn","#,
+        r#""stop_sequence":""},"usage":{"input_tokens":228,"output_tokens":71,"#,
+        r#""cache_creation_input_tokens":0,"cache_read_input_tokens":11008,"#,
+        r#""output_tokens_details":{"thinking_tokens":33}}}"#,
+        "\n\n"
+    );
+
+    let chunks = decode(&[ZERO_START, &text(0, "hi"), LATE_USAGE, STOP]).unwrap();
+    assert_eq!(
+        chunks,
+        vec![
+            FrontierChunk::OutputText("hi".into()),
+            FrontierChunk::Done {
+                // 228 fresh + 11 008 read, in roundhouse's axes.
+                input_tokens: 11_236,
+                cached_input_tokens: 11_008,
+                cache_read_source: CacheReadSource::Provider,
+                cache_write_tokens: 0,
+                output_tokens: 71,
+                reasoning_tokens: 0,
+                provider_reported_cost: None,
+                stop_reason: Some("end_turn".into()),
+            },
+        ]
+    );
+
+    // CONTROL: the same zero prelude with a final frame that reports only
+    // output is still unaccounted. The rule is "some frame reported the
+    // input side", not "a zero prelude is acceptable".
+    let silent = decode(&[ZERO_START, &text(0, "hi"), DELTA, STOP]).unwrap();
+    assert_eq!(silent, vec![FrontierChunk::OutputText("hi".into())]);
+}
+
 #[test]
 fn a_message_delta_that_never_reports_output_before_message_stop_is_unaccounted_rather_than_free() {
     // PROBE (F6, valid): the output-side mirror of the test just above.
