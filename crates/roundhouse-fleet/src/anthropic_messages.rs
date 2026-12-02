@@ -61,6 +61,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use roundhouse_core::control::TurnCredential;
+use roundhouse_core::item::Role;
 use roundhouse_core::routing::Target;
 
 use crate::frontier::{
@@ -68,7 +69,7 @@ use crate::frontier::{
 };
 use crate::usage::WireProtocol;
 use stream::SseDecoder;
-use wire::{CacheControl, ContentBlock, Extra};
+use wire::{CacheControl, ContentBlock, Extra, InputMessage, MessageRole};
 
 /// Where a stored Anthropic key authenticates.
 ///
@@ -309,6 +310,49 @@ pub(crate) fn marker_placement(quote: &FrontierQuote) -> Result<MarkerPlacement,
     )
 }
 
+/// The message role an item of `role` is sent under.
+///
+/// Spelled out with no wildcard, so a sixth item role fails to compile here
+/// rather than landing on whichever side a wildcard picked. System and
+/// developer items stay in place as user-side blocks rather than moving to the
+/// top-level `system` field: a system item in mid-log must not jump ahead of
+/// earlier user items. The per-role layout moves message boundaries and
+/// nothing else.
+fn wire_role(role: Role) -> MessageRole {
+    match role {
+        Role::Assistant => MessageRole::Assistant,
+        Role::System | Role::Developer | Role::User | Role::Tool => MessageRole::User,
+    }
+}
+
+/// `blocks` grouped into messages: one user message holding them all, or, when
+/// `roles` names one role per block, a new message wherever the wire role
+/// changes.
+///
+/// Only the message boundaries move. The blocks, their order and their markers
+/// are the caller's, so a marker placed over the flat sequence lands on the
+/// same block either way.
+///
+/// The per-role layout applies only when the first and last messages are both
+/// user-side. The API wants a user message first, and a trailing assistant
+/// message is a prefill some models refuse; either way the one-message body is
+/// the safe answer.
+fn lay_out(blocks: Vec<ContentBlock>, roles: &[Role]) -> Vec<InputMessage> {
+    let wire: Vec<MessageRole> = roles.iter().copied().map(wire_role).collect();
+    let user_ends = wire.first() == Some(&MessageRole::User) && wire.last() == wire.first();
+    if !user_ends {
+        return vec![InputMessage::new(MessageRole::User, blocks)];
+    }
+    let mut messages: Vec<InputMessage> = Vec::new();
+    for (block, role) in blocks.into_iter().zip(wire) {
+        match messages.last_mut() {
+            Some(message) if message.role == role => message.content.push(block),
+            _ => messages.push(InputMessage::new(role, vec![block])),
+        }
+    }
+    messages
+}
+
 /// Executes turns against an Anthropic-Messages upstream.
 ///
 /// Two `reqwest::Client`s so that a forwarded seat token never shares a
@@ -512,7 +556,8 @@ impl AnthropicMessagesClient {
         // `FrontierError::Upstream` would be worse than a panic, because that
         // arm is the one the redaction path scrubs an *upstream's* words out of
         // — putting our own sentences in it makes the arm mean two things.
-        let content = serde_json::to_value(content).expect("text blocks serialize");
+        let messages = serde_json::to_value(lay_out(content, &quote.segment_roles))
+            .expect("text blocks serialize");
 
         let mut body = json!({
             "model": model,
@@ -523,15 +568,17 @@ impl AnthropicMessagesClient {
             // be.
             "max_tokens": quote.output_token_cap.unwrap_or(DEFAULT_MAX_TOKENS),
             "stream": true,
-            // **One user message, several blocks.** Structural parity with the
-            // Responses client, which also wraps the whole render in one user
-            // message: the prompt is a single `<|role|>`-prefixed projection of
-            // the log, and re-deriving roles from it here would be a second
-            // projection able to disagree with `rendered()` — and therefore with
-            // `turn_id_for` and every block hash. The blocks are a *slicing* of
-            // that one string, which is why the segments are asserted to rejoin
-            // to it byte-exactly.
-            "messages": [{ "role": "user", "content": content }],
+            // **One user message, several blocks, by default.** Structural
+            // parity with the Responses client, which also wraps the whole
+            // render in one user message: the prompt is a single
+            // `<|role|>`-prefixed projection of the log, and re-deriving roles
+            // from it here would be a second projection able to disagree with
+            // `rendered()` — and therefore with `turn_id_for` and every block
+            // hash. The blocks are a *slicing* of that one string, which is
+            // why the segments are asserted to rejoin to it byte-exactly. A
+            // target whose quote carries roles gets the same blocks split at
+            // role changes instead; see `lay_out`.
+            "messages": messages,
         });
         // **The client's tool definitions, verbatim but for the marker
         // lifetimes normalized above.**
@@ -888,6 +935,7 @@ mod tests {
             wire_protocol,
             prompt: prompt(),
             segment_boundaries: boundaries(),
+            segment_roles: Vec::new(),
             // No prior dispatch on these fixtures; the tests that need one set
             // it, the way they set tools.
             previous_marker: PreviousMarker::Unmarked,
@@ -1072,6 +1120,367 @@ mod tests {
         // is no session or cache-key property on this wire at all, so sending
         // one would be an unknown field on a closed schema.
         assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    /// A quote whose segments are `items`, each rendered `<|role|>text` the
+    /// way `Item::render` does, carrying their roles for the per-role layout.
+    fn roled(items: &[(Role, &str)]) -> FrontierQuote {
+        let renders: Vec<String> = items
+            .iter()
+            .map(|(role, text)| format!("<|{}|>{text}", role.as_str()))
+            .collect();
+        let mut segment_boundaries = Vec::new();
+        let mut end = 0;
+        for render in &renders[..renders.len() - 1] {
+            end += render.len();
+            segment_boundaries.push(end);
+        }
+        FrontierQuote {
+            prompt: renders.concat(),
+            segment_boundaries,
+            segment_roles: items.iter().map(|(role, _)| *role).collect(),
+            ..quote(TurnCredential::Absent, SPOKEN)
+        }
+    }
+
+    /// The same quote with its roles dropped: today's single-message layout.
+    fn unroled(quote: &FrontierQuote) -> FrontierQuote {
+        FrontierQuote {
+            segment_roles: Vec::new(),
+            ..quote.clone()
+        }
+    }
+
+    /// Each message's role and how many blocks it holds.
+    fn message_shape(body: &Value) -> Vec<(String, usize)> {
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .map(|message| {
+                (
+                    message["role"].as_str().expect("a role").to_string(),
+                    message["content"].as_array().expect("blocks").len(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every block of every message, in order.
+    fn flat_blocks(body: &Value) -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .flat_map(|message| message["content"].as_array().expect("blocks").clone())
+            .collect()
+    }
+
+    /// `messages` with every `cache_control` removed, so two turns can be
+    /// compared on what a whole-message cache matches.
+    fn messages_without_markers(body: &Value) -> Vec<Value> {
+        let mut messages = body["messages"].as_array().expect("messages").clone();
+        for message in &mut messages {
+            for block in message["content"].as_array_mut().expect("blocks") {
+                block
+                    .as_object_mut()
+                    .expect("a block")
+                    .remove("cache_control");
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn the_per_role_layout_starts_a_message_where_the_wire_role_changes() {
+        let quote = roled(&[
+            (Role::Developer, "prefer small diffs"),
+            (Role::User, "fix the parser"),
+            (Role::Assistant, "reading it"),
+            (
+                Role::Assistant,
+                "<tool_call id=\"c1\" name=\"grep\">{}</tool_call>",
+            ),
+            (Role::Tool, "3 hits"),
+            (Role::User, "and the tests"),
+        ]);
+        let body = AnthropicMessagesClient::body(&quote, "hy4-flash").unwrap();
+
+        assert_eq!(
+            message_shape(&body),
+            vec![
+                ("user".to_string(), 2),
+                ("assistant".to_string(), 2),
+                ("user".to_string(), 2),
+            ],
+            "developer and tool items are user-side; consecutive same-role \
+             segments share a message"
+        );
+        // Still a slicing of the one render: only message boundaries moved.
+        let rejoined: String = flat_blocks(&body)
+            .iter()
+            .map(|block| block["text"].as_str().expect("a text block").to_string())
+            .collect();
+        assert_eq!(rejoined, quote.prompt);
+        assert!(
+            body.get("system").is_none(),
+            "a developer item stays in place as a user-side block"
+        );
+    }
+
+    /// **The property the per-role layout exists for: turn N's messages are a
+    /// prefix of turn N+1's.**
+    ///
+    /// Some providers' prompt caches match whole messages: a request reads the
+    /// cache only when the previous request's complete message list is a
+    /// prefix of the new one. Tencent TokenHub's Hunyuan models (`hy4`,
+    /// `hy4-flash`, Messages dialect) behave this way. Measured through a
+    /// recording proxy on 2026-11-28, three turns of one agent conversation:
+    ///
+    /// - The single-message body: 0 cache-read tokens on turns 2 and 3,
+    ///   although the text prefix was byte-identical.
+    /// - The same blocks, same text, same order, split into one message per
+    ///   run of the same wire role: 12544 and 13312 cache-read tokens on
+    ///   turns 2 and 3 for hy4-flash, 12608 and 13248 for hy4. In those
+    ///   three turns the models still answered with real `tool_use` blocks
+    ///   and copied none of the transcript markup.
+    /// - The moving `cache_control` markers did not prevent the hit, which is
+    ///   why they are set aside here.
+    /// - The document in `system` with one growing user message: 0 hits. No
+    ///   `system` field and real alternating messages: hits.
+    ///
+    /// A real agent task cost 2.2x (hy4-flash) and 1.8x (hy4) more through
+    /// roundhouse than direct for this reason alone.
+    ///
+    /// **The layout fixes the cache, not the tool calls.** Both layouts show
+    /// an earlier tool call to the model as text. One hy4 request, sent 30
+    /// times per layout on 2026-11-29, came back with a malformed tool call
+    /// 15 times on the single layout and 24 times on this one: a required
+    /// key missing, the provider's own `<arg_key:...>` markup inside the
+    /// input, or input that was not JSON. With real `tool_use` and
+    /// `tool_result` blocks it came back malformed 0 times, and hy4-flash
+    /// never did in any layout. A green run of this test says a
+    /// whole-message cache can hit. It says nothing about what a model does
+    /// with the text.
+    #[test]
+    fn a_per_role_turn_is_a_message_prefix_of_the_next_turn() {
+        let turn1 = [
+            (Role::System, "you are a coding agent"),
+            (Role::User, "fix the parser"),
+            (
+                Role::Assistant,
+                "<tool_call id=\"c1\" name=\"grep\">{}</tool_call>",
+            ),
+            (Role::Tool, "3 hits"),
+        ];
+        let mut turn2 = turn1.to_vec();
+        turn2.push((Role::Assistant, "found it in lexer.rs"));
+        turn2.push((Role::User, "now add a test"));
+        let (turn1, turn2) = (roled(&turn1), roled(&turn2));
+        assert!(
+            turn2.prompt.starts_with(&turn1.prompt),
+            "the fixture's premise: one conversation, appended to"
+        );
+
+        let first =
+            messages_without_markers(&AnthropicMessagesClient::body(&turn1, "hy4-flash").unwrap());
+        let second =
+            messages_without_markers(&AnthropicMessagesClient::body(&turn2, "hy4-flash").unwrap());
+        assert!(
+            second.len() > first.len() && second[..first.len()] == first[..],
+            "turn 1's messages must be element-for-element a prefix of turn 2's, \
+             or a provider that caches whole messages reads nothing:\n\
+             turn 1: {first:#?}\nturn 2: {second:#?}"
+        );
+
+        // CONTROL: the single layout does not have this property, so the
+        // assertion above is about the layout and not true of any body.
+        let first = messages_without_markers(
+            &AnthropicMessagesClient::body(&unroled(&turn1), "hy4-flash").unwrap(),
+        );
+        let second = messages_without_markers(
+            &AnthropicMessagesClient::body(&unroled(&turn2), "hy4-flash").unwrap(),
+        );
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(
+            first[0], second[0],
+            "one growing message is never a whole-message prefix of the next"
+        );
+    }
+
+    /// **Markers are placed over the flat block sequence, not per message.**
+    /// The same block carries the same `cache_control` in both layouts, so
+    /// the placement the ledger records means the same thing either way.
+    #[test]
+    fn the_per_role_layout_moves_no_cache_marker() {
+        // Twenty-six items and a previous marker at block 4, so the body
+        // carries both the penultimate marker and the reach-back one.
+        let texts: Vec<String> = (0..26).map(|index| format!("item {index}")).collect();
+        let items: Vec<(Role, &str)> = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let role = match index {
+                    0 => Role::System,
+                    25 => Role::User,
+                    odd if odd % 2 == 1 => Role::Assistant,
+                    _ => Role::Tool,
+                };
+                (role, text.as_str())
+            })
+            .collect();
+        let quote = FrontierQuote {
+            previous_marker: PreviousMarker::Block(4),
+            ..roled(&items)
+        };
+
+        let per_role = AnthropicMessagesClient::body(&quote, "hy4-flash").unwrap();
+        let single = AnthropicMessagesClient::body(&unroled(&quote), "hy4-flash").unwrap();
+        assert!(
+            message_shape(&per_role).len() > 1,
+            "the per-role layout applied, so this compares two layouts"
+        );
+
+        let markers = |body: &Value| -> Vec<(usize, Value)> {
+            flat_blocks(body)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, block)| {
+                    block
+                        .get("cache_control")
+                        .cloned()
+                        .map(|marker| (index, marker))
+                })
+                .collect()
+        };
+        assert_eq!(markers(&single).len(), 2, "both markers are placed");
+        assert_eq!(markers(&per_role), markers(&single));
+        assert_eq!(flat_blocks(&per_role), flat_blocks(&single));
+    }
+
+    /// **The per-role layout applies only between two user-side ends.** The
+    /// Messages API wants the first message to be a user message, and a
+    /// trailing assistant message is a prefill some models refuse. Either
+    /// way the body falls back to today's one user message.
+    #[test]
+    fn a_conversation_with_an_assistant_end_or_no_roles_falls_back_to_one_message() {
+        let leading = roled(&[
+            (Role::Assistant, "hello"),
+            (Role::User, "fix it"),
+            (Role::Assistant, "done"),
+            (Role::User, "thanks"),
+        ]);
+        let trailing = roled(&[
+            (Role::User, "fix it"),
+            (Role::Assistant, "done"),
+            (Role::User, "thanks"),
+            (Role::Assistant, "you're welcome"),
+        ]);
+        for quote in [&leading, &trailing] {
+            let body = AnthropicMessagesClient::body(quote, "hy4-flash").unwrap();
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                serde_json::to_string(
+                    &AnthropicMessagesClient::body(&unroled(quote), "hy4-flash").unwrap()
+                )
+                .unwrap(),
+                "roles {:?} must fall back to the single-message body",
+                quote.segment_roles
+            );
+            assert_eq!(message_shape(&body), vec![("user".to_string(), 4)]);
+        }
+
+        // Empty roles: today's body, spelled out.
+        let body =
+            AnthropicMessagesClient::body(&quote(TurnCredential::Absent, SPOKEN), "claude-sonnet")
+                .unwrap();
+        assert_eq!(
+            serde_json::to_string(&body["messages"]).unwrap(),
+            serde_json::to_string(&json!([{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": SYSTEM },
+                    { "type": "text", "text": HISTORY, "cache_control": { "type": "ephemeral" } },
+                    { "type": "text", "text": TURN },
+                ],
+            }]))
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn roles_that_do_not_describe_the_segments_are_refused_not_guessed() {
+        // PROBE: one role short and one too many. Grouping on either would put
+        // an item's text under its neighbour's role.
+        let base = roled(&[(Role::User, "a"), (Role::Assistant, "b"), (Role::User, "c")]);
+        for bad in [
+            vec![Role::User, Role::Assistant],
+            vec![Role::User, Role::Assistant, Role::User, Role::User],
+        ] {
+            let quote = FrontierQuote {
+                segment_roles: bad.clone(),
+                ..base.clone()
+            };
+            let error = AnthropicMessagesClient::body(&quote, "hy4-flash")
+                .expect_err(&format!("{bad:?} must be refused"));
+            assert!(
+                matches!(error, FrontierError::MalformedQuote(_)),
+                "{error} for {bad:?}"
+            );
+            assert!(
+                matches!(
+                    quote.marker_placement(),
+                    Err(FrontierError::MalformedQuote(_))
+                ),
+                "a request that is never sent has no placement to record"
+            );
+        }
+
+        // CONTROL: the matching list is accepted.
+        assert!(AnthropicMessagesClient::body(&base, "hy4-flash").is_ok());
+    }
+
+    /// The per-role sibling of
+    /// `the_outbound_body_names_only_properties_the_request_schema_allows`:
+    /// splitting into messages must add no top-level field, and each message
+    /// carries only a role the API has and its content.
+    #[test]
+    fn a_per_role_body_names_only_properties_the_request_schema_allows() {
+        let pin = wire::pin::spec_pin();
+        let schema = &pin["vocabulary"]["create_message_params"];
+        let allowed = wire::pin::strings(&schema["properties"]);
+
+        let body = AnthropicMessagesClient::body(
+            &roled(&[
+                (Role::System, "be brief"),
+                (Role::User, "fix it"),
+                (Role::Assistant, "done"),
+                (Role::User, "thanks"),
+            ]),
+            "hy4-flash",
+        )
+        .unwrap();
+        for field in body.as_object().expect("the body is an object").keys() {
+            assert!(
+                allowed.iter().any(|property| property == field),
+                "`{field}` is not a property of CreateMessageParams"
+            );
+        }
+        for required in wire::pin::strings(&schema["required"]) {
+            assert!(body.get(&required).is_some(), "`{required}` is required");
+        }
+
+        let messages = body["messages"].as_array().expect("messages");
+        assert!(messages.len() > 1, "the per-role layout applied");
+        for message in messages {
+            let keys: Vec<&String> = message.as_object().expect("a message").keys().collect();
+            assert_eq!(keys.len(), 2, "only role and content: {message}");
+            assert!(
+                ["user", "assistant"].contains(&message["role"].as_str().unwrap_or("")),
+                "{message}"
+            );
+            assert!(message["content"].is_array());
+        }
     }
 
     /// **The client's tools ride out byte-for-byte, and only when it sent

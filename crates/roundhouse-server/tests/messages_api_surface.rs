@@ -301,6 +301,7 @@ fn cross_dialect_catalog() -> StaticFrontierCatalog {
         provider: "openrouter".into(),
         model: "cross-dialect-flagship".into(),
         wire_protocol: WireProtocol::OpenAiResponses,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
         pricing: ProviderPricing {
             input_per_mtok_usd: 3.0,

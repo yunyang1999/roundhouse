@@ -33,6 +33,8 @@ Anthropic caches only what an explicit `cache_control` marker names, so a reques
 - A request carries at most four markers. If the client's tools already use them, Roundhouse sends fewer or none.
 - A one-hour target gets `ttl: "1h"` on every marker. See [Configure providers and the catalog](catalog.md#cache-lifetime-on-anthropic-messages).
 
+Markers are not enough on a provider whose cache matches whole messages. By default Roundhouse sends the conversation as one user message, and such a cache then reads nothing on any turn. Set `message_layout` to `per_role` on those entries. See [Message layout on Anthropic Messages](catalog.md#message-layout-on-anthropic-messages).
+
 On the Responses wire, `prompt_cache_key` steers a request to a node that caches by itself, and Roundhouse always sends one.
 
 ## Run the offline suite

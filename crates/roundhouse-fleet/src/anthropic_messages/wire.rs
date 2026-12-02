@@ -406,6 +406,38 @@ impl ContentBlock {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Request messages
+// ---------------------------------------------------------------------------
+
+/// The two roles a request's `messages` entry can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    User,
+    Assistant,
+}
+
+/// One entry of a request's `messages` array, as the dispatch client builds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputMessage {
+    pub role: MessageRole,
+    pub content: Vec<ContentBlock>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl InputMessage {
+    /// A message of `role` holding `content`, nothing else.
+    pub fn new(role: MessageRole, content: Vec<ContentBlock>) -> Self {
+        Self {
+            role,
+            content,
+            extra: Extra::new(),
+        }
+    }
+}
+
 /// One `content_block_delta` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

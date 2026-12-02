@@ -54,8 +54,8 @@ use roundhouse_core::store::SessionStore;
 use roundhouse_core::validate::{ControlCallDialect, SideCall};
 use roundhouse_fleet::{
     FleetError, FleetQuery, FrontierChunk, FrontierClient, FrontierClients, FrontierError,
-    FrontierQuote, FrontierStream, LocalFleet, LocalQuote, PreviousMarker, StaticFrontierCatalog,
-    WireProtocol,
+    FrontierQuote, FrontierStream, LocalFleet, LocalQuote, MessageLayout, PreviousMarker,
+    StaticFrontierCatalog, WireProtocol,
 };
 use roundhouse_mcp::ControlStore;
 use serde_json::Value;
@@ -3107,6 +3107,13 @@ impl<S: SessionStore, T: Tokenizer + Clone + 'static> Engine<S, T> {
             // the one part of this prompt that is new this turn and
             // must not be inside the block a breakpoint caches.
             segment_boundaries,
+            // Roles only for a target that groups blocks by role, so every
+            // other quote keeps the one-message body. Read off the same
+            // assembler as the boundaries, one per segment.
+            segment_roles: match spec.message_layout {
+                MessageLayout::Single => Vec::new(),
+                MessageLayout::PerRole => assembler.item_roles(),
+            },
             // **Where the *previous* request to this same target put
             // its marker**, so a client whose provider only looks a
             // bounded distance back from a marker can still reach that

@@ -24,6 +24,7 @@ use serde_json::json;
 
 use roundhouse_core::control::{CredentialError, TurnCredential};
 use roundhouse_core::event::CacheReadSource;
+use roundhouse_core::item::Role;
 use roundhouse_core::metrics::{ReferenceModel, ShadowPricing};
 use roundhouse_core::routing::ledger::TargetState;
 use roundhouse_core::routing::{
@@ -57,6 +58,28 @@ pub struct FrontierModelSpec {
     pub base_ttft_ms: f64,
     /// Additional TTFT per uncached prompt token.
     pub ttft_ms_per_uncached_token: f64,
+    /// Where message boundaries fall in a request to this target. Only the
+    /// Messages client reads it; absent means [`MessageLayout::Single`].
+    #[serde(default)]
+    pub message_layout: MessageLayout,
+}
+
+/// How a request's blocks are grouped into messages.
+///
+/// The blocks are the same either way: a slicing of the one render, in order.
+/// Only the message boundaries differ.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageLayout {
+    /// One user message holding every block. What Anthropic's own endpoint
+    /// has been validated against.
+    #[default]
+    Single,
+    /// A new message wherever the wire role changes, for a provider whose
+    /// prompt cache matches whole messages: it reads the cache only when the
+    /// previous request's message list is a prefix of this one, which one
+    /// growing message never is.
+    PerRole,
 }
 
 /// Why [`FrontierModelSpec::requested_cache_lifetime`] could not name a
@@ -676,6 +699,13 @@ pub struct FrontierQuote {
     /// each on a UTF-8 character boundary; anything else is refused by
     /// [`Self::segments`] rather than sliced.
     pub segment_boundaries: Vec<usize>,
+    /// The role of the item each segment renders, one per segment, or empty.
+    ///
+    /// Empty means "send one message", which is what every construction site
+    /// that does not set it means. Non-empty only when the target's catalog
+    /// entry asks for [`MessageLayout::PerRole`]: the layout decision travels
+    /// here because a client cannot ask the catalog.
+    pub segment_roles: Vec<Role>,
     /// Where the *previous* request to this target put its own conversation
     /// marker, as the ledger remembers it.
     ///
@@ -881,10 +911,10 @@ impl FrontierQuote {
     /// An empty boundary list is not a failure: it is a caller that knows
     /// nothing about item structure, and the whole prompt as one segment is the
     /// correct answer for it.
+    ///
+    /// [`Self::segment_roles`], when not empty, must name one role per
+    /// segment; any other length is refused here too.
     pub fn segments(&self) -> Result<Vec<&str>, FrontierError> {
-        if self.segment_boundaries.is_empty() {
-            return Ok(vec![&self.prompt]);
-        }
         let mut previous = 0usize;
         for &boundary in &self.segment_boundaries {
             if boundary <= previous || boundary >= self.prompt.len() {
@@ -910,6 +940,15 @@ impl FrontierQuote {
             start = boundary;
         }
         segments.push(&self.prompt[start..]);
+        // Roles that do not line up with the segments would put an item's
+        // text under its neighbour's role, and the blocks would still rejoin.
+        if !self.segment_roles.is_empty() && self.segment_roles.len() != segments.len() {
+            return Err(FrontierError::MalformedQuote(format!(
+                "{} segment roles for {} segments",
+                self.segment_roles.len(),
+                segments.len()
+            )));
+        }
         Ok(segments)
     }
 
@@ -1560,6 +1599,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "claude".into(),
             wire_protocol: WireProtocol::AnthropicMessages,
+            message_layout: MessageLayout::Single,
             cache_model: CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
             pricing: ProviderPricing {
                 input_per_mtok_usd: 3.0,
@@ -1778,6 +1818,7 @@ mod tests {
             session_id: None,
             thread_id: None,
             segment_boundaries: Vec::new(),
+            segment_roles: Vec::new(),
             prompt_cache_key: "sess_x".into(),
             expected_output_tokens: None,
             output_token_cap: None,

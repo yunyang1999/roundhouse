@@ -149,6 +149,7 @@ fn free_catalog() -> StaticFrontierCatalog {
         provider: "anthropic".into(),
         model: "claude".into(),
         wire_protocol: WireProtocol::AnthropicMessages,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
         pricing: ProviderPricing::free(),
         quality_prior: 0.95,

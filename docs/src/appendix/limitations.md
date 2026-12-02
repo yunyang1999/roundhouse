@@ -78,6 +78,9 @@ This appendix lists what Roundhouse does not do, one current limit per line, wit
 
 - `CacheLedger::invalidate` has no production caller. Prefix admission forks a rewritten history into a new session with a cold ledger instead.
 - No live Anthropic request has confirmed a read through the second cache marker. See [Measure cache reuse](../guides/cache-reuse.md).
+- The default Messages layout is one user message, which reads nothing from a cache that matches whole messages. `message_layout: per_role` is set per catalog entry and nothing detects the need for it. Only Hunyuan on Tencent TokenHub was measured, and no run tested the per-role layout against Anthropic's own endpoint. See [Configure providers and the catalog](../guides/catalog.md#message-layout-on-anthropic-messages).
+- The Responses client always sends one user message. It has no per-role layout.
+- Every layout sends an earlier tool call as text, not as a `tool_use` block. On `hy4` this led to malformed tool calls, more often on `per_role`, and real blocks removed the fault. No layout sends real blocks. See [Measurements](../operations/measurements.md#malformed-tool-calls-on-hy4).
 
 ## Redis
 

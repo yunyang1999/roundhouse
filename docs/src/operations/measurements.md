@@ -1,6 +1,6 @@
 # Measurements
 
-This chapter records measured numbers with their setup, source, and revision, and what each number does not prove. Roundhouse was in the request path for none of them.
+This chapter records measured numbers with their setup, source, and revision, and what each number does not prove. Roundhouse was in the request path only for the last section, on message layout.
 
 ## Local prefix-cache reuse on Dynamo and vLLM
 
@@ -118,3 +118,102 @@ EPP sizing, from `llm-d/llm-d-router` at `e051872` (`docs/operations.md`), for b
 | Active-Active throughput, 1 to 4 replicas | 1.0x, 2.0x, 2.7x, 3.5x |
 
 Reading: the routing decision is almost free. The cost is buffering, parsing, and prefix-hashing the body, which an embedded selection service avoids (see [Routing and the selection service](../concepts/routing.md)). Active-Active replicas keep flow-control and prefix state per replica. Upstream says to avoid Active-Active with approximate prefix routing, because the partitioned state lowers prefix-cache hit rates.
+
+## Message layout and cache reads on Tencent TokenHub
+
+This measurement shows what a provider's prompt cache reads under the two message layouts of the Messages client. Roundhouse was in the request path. See [Message layout on Anthropic Messages](../guides/catalog.md#message-layout-on-anthropic-messages) for the setting.
+
+Source: runs on 2026-11-28 and 2026-11-29 against Roundhouse at `4a0ea46` with the `message_layout` change applied. The recording proxy and the replay script are not in this tree.
+
+Setup:
+
+| Item | Value |
+|---|---|
+| Endpoint | Tencent TokenHub, `https://tokenhub.tencentmaas.com/v1/messages`, Anthropic Messages dialect |
+| Models | `hy4-flash` and `hy4` (Hunyuan). `deepseek-v4.1-flash` and `kimi-k3.1-pro` as controls. |
+| Client | Claude Code 2.1.332, headless, with the Read, Edit, Write, Glob, and Grep tools |
+| Workload | One bug-fix task on a two-file Python project. Roundhouse sent three upstream requests of about 12,700, 13,300, and 13,800 input tokens. |
+| Instrument | A recording proxy between Roundhouse and TokenHub. It stores each request body and the `usage` object of each response. |
+| Metric | `cache_read_input_tokens` as the provider reports it |
+
+### Replay of one recorded session
+
+The three request bodies of one session, sent on the `single` layout, were replayed against each model in both layouts. The `per_role` replay holds the same blocks in the same order, split into a new message where the wire role changes. Each replay changed a few bytes of the first block, so that it did not read the cache of the replay before it.
+
+| Model | Layout | Messages in request 2 and 3 | Cache read, request 2 | Cache read, request 3 |
+|---|---|---|---|---|
+| `hy4-flash` | `single` | 1, 1 | 0 | 0 |
+| `hy4-flash` | `per_role` | 3, 5 | 12,544 | 13,312 |
+| `hy4` | `single` | 1, 1 | 768 | 704 |
+| `hy4` | `per_role` | 3, 5 | 12,608 | 13,248 |
+| `deepseek-v4.1-flash` | `single` | 1, 1 | 12,928 | 13,568 |
+| `deepseek-v4.1-flash` | `per_role` | 3, 5 | 12,928 | 13,568 |
+| `kimi-k3.1-pro` | `single` | 1, 1 | 11,776 | 12,288 |
+| `kimi-k3.1-pro` | `per_role` | 3, 5 | 11,776 | 12,544 |
+
+Reading:
+
+- On Hunyuan the `single` layout reads almost nothing, although the text of each request starts with the whole text of the request before it. `hy4` reads about 700 tokens on every request, the first one included.
+- On Hunyuan the `per_role` layout reads the prefix that the previous request sent.
+- DeepSeek and Kimi read the same prefix in both layouts.
+- In these replays every model answered with real `tool_use` blocks in both layouts, and no answer copied the `<|role|>` or `<tool_call>` markup of the transcript. A longer look at `hy4` found a fault. See [Malformed tool calls on `hy4`](#malformed-tool-calls-on-hy4).
+
+Two control sessions sent to Hunyuan without Roundhouse agree with this. Three turns as alternating user and assistant messages read 11,264 tokens (`hy4-flash`) and 11,072 tokens (`hy4`) on turns 2 and 3. The same document in the `system` field, with one growing user message, read 0 on every turn.
+
+### Live runs of the task
+
+Each row is one run of the workload. The token counts are sums over the requests of the run, as the provider reported them. Every run fixed the bug. The `single` rows are from 2026-11-28 and the other rows from 2026-11-29. A direct run is Claude Code against TokenHub with no Roundhouse.
+
+| Model | Path | Requests | Input tokens not from cache | Cache-read tokens | Output tokens | Cached share of input |
+|---|---|---|---|---|---|---|
+| `hy4-flash` | Roundhouse, `single` | 3 | 39,071 | 768 | 822 | 1.9% |
+| `hy4-flash` | Roundhouse, `per_role` | 5 | 14,589 | 52,608 | 602 | 78.3% |
+| `hy4-flash` | Direct | 5 | 13,842 | 52,224 | 755 | 79.0% |
+| `hy4` | Roundhouse, `single` | 3 | 38,713 | 1,216 | 2,432 | 3.0% |
+| `hy4` | Roundhouse, `per_role` | 8 | 14,388 | 95,808 | 4,691 | 86.9% |
+| `hy4` | Direct | 3 | 13,936 | 26,816 | 2,499 | 65.8% |
+
+Reading:
+
+- On `per_role`, every request after the first read the prefix that the request before it sent.
+- On `hy4-flash`, the `per_role` run and the direct run used almost the same tokens.
+- The `hy4` run on `per_role` needed 8 requests. Two of its tool calls were malformed, the client refused them, and the model had to call again. The next section measures that fault.
+
+### Malformed tool calls on `hy4`
+
+In both layouts Roundhouse sends an earlier tool call as text: `<tool_call id="..." name="...">{...}</tool_call>`. One request of the `hy4` run above, the one whose answer held the first malformed call, was sent again many times in three layouts:
+
+- `per_role`, as recorded: 5 messages.
+- `single`: the same blocks in one user message.
+- Structured: a `system` field and real `tool_use` and `tool_result` blocks. Roundhouse cannot send this layout. The replay script built it.
+
+Each request was streamed with the default sampling of the provider. A tool call counts as malformed when its input is not a JSON object, lacks a key that the tool schema requires, holds a key that the schema does not name, or names a tool that the request does not offer.
+
+| Model | Layout | Answers | Answers with a malformed tool call |
+|---|---|---|---|
+| `hy4` | `per_role` | 30 | 24 |
+| `hy4` | `single` | 30 | 15 |
+| `hy4` | Structured | 30 | 0 |
+| `hy4-flash` | `per_role` | 10 | 0 |
+| `hy4-flash` | `single` | 10 | 0 |
+| `hy4-flash` | Structured | 10 | 0 |
+
+The malformed calls were of four kinds: a `Write` call without its `file_path`, input that held markup of the provider's own tool-call format (`<arg_key:...>`, `</arg_value:...>`), input that was not JSON, and a tool name that was text of the transcript, such as a call id.
+
+Reading:
+
+- On `hy4`, the text form of earlier tool calls is enough to break the next tool call. It broke half of the answers on `single`, the default layout.
+- `per_role` made the fault more frequent on `hy4`: 24 of 30 answers against 15 of 30. The chance of a difference this large with no real effect is about 3% (Fisher's exact test).
+- Real blocks removed the fault.
+- `hy4-flash` showed no fault in any layout.
+
+A second request of the same run, the one whose answer held the second malformed call, gave 1 malformed call in 10 answers on `per_role`. It was not sent in the other layouts.
+
+### What these runs do not prove
+
+- There is one task, and one run for each row of the live table. The number of requests in a run changes from run to run.
+- The fault rates are for one or two points of one conversation. No rate over a whole task or a set of tasks was measured.
+- Whether `per_role` lowers or raises the cost of a solved task on `hy4` is not measured. It saves input tokens and adds requests.
+- The cache rule of Hunyuan is inferred from these runs. It was not read from a provider document.
+- One of three `per_role` replays on `kimi-k3.1-pro` read 256 tokens on request 3. The other two read 12,544.
+- Nothing here was run against Anthropic's own endpoint.

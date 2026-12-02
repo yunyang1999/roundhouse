@@ -34,7 +34,7 @@ Any other key stops the load. `local_quality` values, `default_local_quality`, a
 
 ## Model entries
 
-Each entry in `models` is one hosted target, identified by the pair `(provider, model)`. All fields are required.
+Each entry in `models` is one hosted target, identified by the pair `(provider, model)`. All fields are required except `message_layout`.
 
 | Field | Meaning |
 |---|---|
@@ -42,6 +42,7 @@ Each entry in `models` is one hosted target, identified by the pair `(provider, 
 | `model` | The provider's own model id. Write the full id. |
 | `wire_protocol` | The dialect this target speaks. See [Dialects](#dialects). |
 | `cache_model` | How the router predicts this target's prompt cache. See [Cache model](#cache-model). |
+| `message_layout` | Optional. Where the message boundaries fall in a Messages request: `single` (default) or `per_role`. See [Message layout on Anthropic Messages](#message-layout-on-anthropic-messages). |
 | `pricing` | Four prices, in US dollars per million tokens. See [Pricing](#pricing). |
 | `quality_prior` | Relative capability, `0.0..=1.0`. It is configuration, not measurement. |
 | `base_ttft_ms` | Latency floor before any prefill: network plus queueing. |
@@ -98,6 +99,25 @@ The Anthropic wire has two cache lifetimes: five minutes with no `ttl` field, an
 A refused entry would let the ledger model a cache as warm for longer than the wire asks, such as ten minutes against five. The router would then price hits that never happen. The rules apply to every `anthropic_messages` entry, including a gateway that fronts Messages.
 
 Roundhouse gives the client's tool cache markers the lifetime of its conversation markers, because a shorter marker must not come before a longer one.
+
+### Message layout on Anthropic Messages
+
+Roundhouse rebuilds each prompt from its log and sends it as text blocks, one block per log item. `message_layout` sets where the message boundaries fall.
+
+| `message_layout` | Request body |
+|---|---|
+| `single` (default) | One user message that holds every block. |
+| `per_role` | A new message wherever the role changes. Assistant items go in `assistant` messages. All other items, system and developer items included, go in `user` messages. |
+
+The blocks, their text, their order, and their cache markers are the same in both layouts.
+
+Use `per_role` for a provider whose cache matches whole messages. Such a cache reads an entry only when the message list of the earlier request is a prefix of the new one. One message that grows each turn never matches, so every turn bills at the full input rate. Hunyuan on Tencent TokenHub behaves this way. See [Measurements](../operations/measurements.md#message-layout-and-cache-reads-on-tencent-tokenhub).
+
+`per_role` changes what the cache reads, not how well the model answers. Count malformed tool calls on the model before you set it. On `hy4` the per-role layout raised them, and each malformed call costs one more request. On `hy4-flash` it did not. See [Malformed tool calls on `hy4`](../operations/measurements.md#malformed-tool-calls-on-hy4).
+
+A request whose first or last item is an assistant item uses the `single` layout, also on a `per_role` entry. The Messages API wants a user message first, and a last assistant message is a prefill, which some models refuse.
+
+`per_role` on an entry of another dialect stops the load, because only the Messages client reads the field. `single` stays the default because it is the layout that was run against Anthropic's own endpoint.
 
 ### Identity rules
 
