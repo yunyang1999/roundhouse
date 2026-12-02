@@ -664,10 +664,16 @@ impl SseDecoder {
         // Anthropic's own client leaves open by merging this one field with `??`
         // (Claude Code 2.1.42).
         self.output_tokens = self.output_tokens.max(usage.output_tokens);
-        // A `message_delta` may also restate the input side under some betas.
+        // A `message_delta` may also carry the input side. Under some betas it
+        // restates what the prelude reported. Some gateways report it only
+        // here: TokenHub's Hunyuan models send a prelude of stated zeros and
+        // put the input count and the cache read on this frame, and dropping
+        // them booked every such turn as an estimate with no cache read.
         // Folded with the same greater-than-zero guard the prelude uses, so a
-        // restatement can correct a count but never erase one.
-        if self.saw_input {
+        // late frame can supply or correct a count but never erase one. The
+        // gate is the prelude's own: a frame of zeros still reports nothing.
+        if self.saw_input || usage.reported_any_input() {
+            self.saw_input = true;
             self.input.fold(usage);
         }
     }

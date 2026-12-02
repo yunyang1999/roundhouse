@@ -101,6 +101,29 @@ Everything else is open. Unknown request fields, block types, and betas pass thr
 - **An existing Rust crate.** Anthropic has no official Rust SDK and owns no crate on crates.io. Read at the versions named, `siumai-protocol-anthropic` 0.11.0-beta.10 is client direction only (no `decode_request` or `encode_response`) and speaks a neutral form. `claudius` 0.33.0 has closed `StopReason` and `ContentBlock` enums, lacks 6 of the 12 response blocks, has no TTL on `cache_control` and no `error` stream event, and its default features pull OpenSSL. `adk-anthropic` 2.1.0 declares a non-existent `cache_creation_input_tokens_1h` instead of the nested `cache_creation` object, so its cache counters would be silently wrong. `shunt-gateway` 0.32.0 does untyped `serde_json::Value` surgery and cannot create responses, which Roundhouse must do for local turns. No surveyed crate models `ephemeral_5m_input_tokens` or `ephemeral_1h_input_tokens`, `dynamo-protocols` 5.4.0 has no Anthropic types, and the Relay codec is lossy too (see [Upstream dependencies](upstream.md#the-relay-anthropic-codec-is-lossy)).
 - **Generating the types from the OpenAPI spec.** The spec is strict in one direction only. It has 693 `additionalProperties: false`: 149 on request schemas, 544 on other input shapes, and 0 on response schemas. A faithful generator would put `deny_unknown_fields` on the serve side, and no crate offers a switch to suppress it. `ping` and `error` would still need hand-written types. So the spec is pinned only to check field spellings, the way the ATIF field names are pinned.
 
+### The per-role layout moves message boundaries and keeps the render
+
+**Choice.** With `message_layout: per_role`, the Messages client sends the same text blocks as the default layout and starts a new message wherever the role changes. The blocks are still a slicing of the one render of the log, so the turn id, the block hashes, and the cache markers do not change. See [Configure providers and the catalog](../guides/catalog.md#message-layout-on-anthropic-messages).
+
+**Rejected.**
+
+- **Moving system and developer items to the `system` field.** A system item can come after a user item in the log, and moving it changes the order of the blocks. A body with the document in `system` and one growing user message read nothing from the Hunyuan cache.
+- **`per_role` as the default.** The one-message layout is the one that was run against Anthropic's own endpoint. No measurement shows what the per-role layout does to answer quality there.
+
+### The tool-blocks layout builds two block kinds from the log items
+
+**Choice.** With `message_layout: tool_blocks`, the Messages client sends the per-role body, but it builds the block of a tool call or a tool result from the log item: a `tool_use` or a `tool_result` block. Every other block stays a slice of the one render. The request still carries the render, and the client refuses the request unless every item renders to its slice byte for byte. So the turn id, the block hashes, and the marker placement still come from the one render, and a block cannot disagree with it without a refusal.
+
+**Why.** The two text layouts show an earlier tool call to the model as text. On `hy4` the next tool call was then malformed in 15 of 30 answers to one request on `single`, and in 24 of 30 on `per_role`. With only the tool calls and results as real blocks, it was malformed in none of 30. `hy4-flash` wrote none in any layout. See [Measurements](../operations/measurements.md#malformed-tool-calls-on-hy4).
+
+**Rejected.**
+
+- **Text blocks only.** This keeps the rule "a slicing, never a second rendering" whole. It leaves `hy4` with a malformed tool call in half of the answers of the measured request.
+- **The full structure: a `system` field, text without the `<|role|>` tag, and real thinking blocks.** It removed the fault too, but no better than tool blocks alone, and it changes more. Moving items to `system` changes the block order when a system item comes after a user item. A text block without its tag can be empty, which the Messages API refuses. A stored thinking signature means nothing to a model that did not write it.
+- **Parsing the tool call back out of the slice.** The tags of the render have no escape rule, so a tool output that holds `</tool_result>` would cut in the wrong place. The item already holds the id, the name, and the arguments as fields.
+- **Text for the one call that cannot be a block.** A `tool_use` without its `tool_result` is a 400 on the Messages API. The fallback is the whole request, to the per-role body.
+- **`tool_blocks` as the default.** Only Hunyuan was measured.
+
 ### The stored tool name is not migrated
 
 **Choice.** A forward-only optional `namespace` field on the stored tool call (`crates/roundhouse-core/src/item.rs`).

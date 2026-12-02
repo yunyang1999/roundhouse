@@ -143,6 +143,7 @@ fn catalog_priced_at(output_per_mtok_usd: f64) -> StaticFrontierCatalog {
         provider: "anthropic".into(),
         model: "claude".into(),
         wire_protocol: WireProtocol::AnthropicMessages,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
         // Input free on purpose: it keeps a turn's price independent of how
         // long the conversation has grown, so the turn on which a budget runs

@@ -355,6 +355,124 @@ fn an_automatic_cache_retained_past_the_wire_default_is_refused_on_messages() {
         .expect("a non-Messages dialect's automatic cache is not this guard's business");
 }
 
+/// One entry, parameterized on its dialect and on the `message_layout` line
+/// (empty for none), so a refusal below is about the layout alone.
+fn one_laid_out_entry(wire_protocol: &str, layout_line: &str) -> String {
+    format!(
+        r#"{{
+          "providers": {{ "tokenhub": {{
+            "base_url": "https://gateway.test/v1",
+            "routes": {{
+              "messages": "/messages",
+              "responses": "/responses",
+              "chat_completions": "/chat/completions"
+            }},
+            "auth": {{ "env": "GATEWAY_KEY" }}
+          }} }},
+          "models": [{{
+            "provider": "tokenhub",
+            "model": "hy4-flash",
+            "wire_protocol": "{wire_protocol}",
+            {layout_line}
+            "cache_model": {{ "kind": "deterministic", "ttl_ms": 300000 }},
+            "pricing": {{
+              "input_per_mtok_usd": 1.0,
+              "cached_input_per_mtok_usd": 0.1,
+              "cache_write_per_mtok_usd": 1.25,
+              "output_per_mtok_usd": 4.0
+            }},
+            "quality_prior": 0.6,
+            "base_ttft_ms": 350.0,
+            "ttft_ms_per_uncached_token": 0.002
+          }}]
+        }}"#
+    )
+}
+
+#[test]
+fn a_messages_entry_may_ask_for_the_per_role_layout_and_defaults_to_single() {
+    let config = CatalogConfig::from_json(
+        &one_laid_out_entry("anthropic_messages", r#""message_layout": "per_role","#),
+        "test",
+    )
+    .expect("the Messages client reads the layout");
+    assert_eq!(
+        config.catalog().models()[0].message_layout,
+        MessageLayout::PerRole
+    );
+
+    let config = CatalogConfig::from_json(&one_laid_out_entry("anthropic_messages", ""), "test")
+        .expect("absent is the default");
+    assert_eq!(
+        config.catalog().models()[0].message_layout,
+        MessageLayout::Single,
+        "absent must mean the layout validated against Anthropic's own endpoint"
+    );
+}
+
+/// **A setting that silently does nothing is refused.** Only the Messages
+/// client reads `message_layout`; on any other dialect `per_role` would load,
+/// change nothing, and leave an operator believing the cache fix was on.
+#[test]
+fn the_per_role_layout_on_a_dialect_that_ignores_it_is_refused() {
+    for dialect in ["openai_responses", "openai_chat_completions"] {
+        let error = CatalogConfig::from_json(
+            &one_laid_out_entry(dialect, r#""message_layout": "per_role","#),
+            "test",
+        )
+        .expect_err(&format!("`per_role` does nothing on {dialect}"));
+        assert!(
+            matches!(&error, CatalogError::MessageLayoutIgnored { model, wire_protocol, .. }
+                if model == "tokenhub/hy4-flash" && *wire_protocol == dialect),
+            "{error}"
+        );
+
+        // CONTROL: the same entry saying `single`, or nothing, loads.
+        CatalogConfig::from_json(
+            &one_laid_out_entry(dialect, r#""message_layout": "single","#),
+            "test",
+        )
+        .expect("`single` is what every dialect already does");
+        CatalogConfig::from_json(&one_laid_out_entry(dialect, ""), "test")
+            .expect("absent is `single`");
+    }
+}
+
+#[test]
+fn a_messages_entry_may_ask_for_the_tool_blocks_layout() {
+    let config = CatalogConfig::from_json(
+        &one_laid_out_entry("anthropic_messages", r#""message_layout": "tool_blocks","#),
+        "test",
+    )
+    .expect("the Messages client reads the layout");
+    assert_eq!(
+        config.catalog().models()[0].message_layout,
+        MessageLayout::ToolBlocks
+    );
+}
+
+/// The same refusal as for `per_role`: only the Messages client sends tool
+/// blocks, so `tool_blocks` elsewhere would load and change nothing.
+#[test]
+fn the_tool_blocks_layout_on_a_dialect_that_ignores_it_is_refused() {
+    for dialect in ["openai_responses", "openai_chat_completions"] {
+        let error = CatalogConfig::from_json(
+            &one_laid_out_entry(dialect, r#""message_layout": "tool_blocks","#),
+            "test",
+        )
+        .expect_err(&format!("`tool_blocks` does nothing on {dialect}"));
+        assert!(
+            matches!(&error, CatalogError::MessageLayoutIgnored { model, wire_protocol, .. }
+                if model == "tokenhub/hy4-flash" && *wire_protocol == dialect),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("tool_blocks"),
+            "the refusal names the layout the file set: {error}"
+        );
+    }
+}
+
 /// One minimal entry, parameterized on whatever local section is under
 /// test, so a refusal below is unambiguously about the local numbers.
 fn with_local_section(local: &str) -> String {

@@ -379,6 +379,7 @@ fn spec() -> FrontierModelSpec {
         provider: "anthropic".into(),
         model: "claude".into(),
         wire_protocol: WireProtocol::AnthropicMessages,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 300_000 },
         pricing: ProviderPricing {
             input_per_mtok_usd: 3.0,

@@ -24,6 +24,7 @@ use serde_json::json;
 
 use roundhouse_core::control::{CredentialError, TurnCredential};
 use roundhouse_core::event::CacheReadSource;
+use roundhouse_core::item::{Item, Role};
 use roundhouse_core::metrics::{ReferenceModel, ShadowPricing};
 use roundhouse_core::routing::ledger::TargetState;
 use roundhouse_core::routing::{
@@ -57,6 +58,36 @@ pub struct FrontierModelSpec {
     pub base_ttft_ms: f64,
     /// Additional TTFT per uncached prompt token.
     pub ttft_ms_per_uncached_token: f64,
+    /// Where message boundaries fall in a request to this target, and whether
+    /// tool calls and results go out as tool blocks. Only the Messages client
+    /// reads it; absent means [`MessageLayout::Single`].
+    #[serde(default)]
+    pub message_layout: MessageLayout,
+}
+
+/// How a request's blocks are grouped into messages.
+///
+/// The blocks are a slicing of the one render, in order. `Single` and
+/// `PerRole` differ only in message boundaries; `ToolBlocks` also sends tool
+/// calls and tool results as the API's own blocks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageLayout {
+    /// One user message holding every block. What Anthropic's own endpoint
+    /// has been validated against.
+    #[default]
+    Single,
+    /// A new message wherever the wire role changes, for a provider whose
+    /// prompt cache matches whole messages: it reads the cache only when the
+    /// previous request's message list is a prefix of this one, which one
+    /// growing message never is.
+    PerRole,
+    /// The per-role messages, with each earlier tool call sent as a real
+    /// `tool_use` block and each tool result as a real `tool_result` block.
+    /// For a model that answers a text tool call in the history with a
+    /// malformed tool call of its own (Hunyuan `hy4`). A conversation the
+    /// wire cannot carry as tool blocks goes out as `PerRole` instead.
+    ToolBlocks,
 }
 
 /// Why [`FrontierModelSpec::requested_cache_lifetime`] could not name a
@@ -676,6 +707,19 @@ pub struct FrontierQuote {
     /// each on a UTF-8 character boundary; anything else is refused by
     /// [`Self::segments`] rather than sliced.
     pub segment_boundaries: Vec<usize>,
+    /// The role of the item each segment renders, one per segment, or empty.
+    ///
+    /// Empty means "send one message", which is what every construction site
+    /// that does not set it means. Non-empty only when the target's catalog
+    /// entry asks for [`MessageLayout::PerRole`]: the layout decision travels
+    /// here because a client cannot ask the catalog.
+    pub segment_roles: Vec<Role>,
+    /// The log item each segment renders, one per segment, or empty.
+    ///
+    /// Non-empty only when the target's catalog entry asks for
+    /// [`MessageLayout::ToolBlocks`]. The items carry their own roles, so
+    /// [`Self::segment_roles`] stays empty then.
+    pub segment_items: Vec<Item>,
     /// Where the *previous* request to this target put its own conversation
     /// marker, as the ledger remembers it.
     ///
@@ -881,10 +925,11 @@ impl FrontierQuote {
     /// An empty boundary list is not a failure: it is a caller that knows
     /// nothing about item structure, and the whole prompt as one segment is the
     /// correct answer for it.
+    ///
+    /// [`Self::segment_roles`], when not empty, must name one role per
+    /// segment; any other length is refused here too. So are
+    /// [`Self::segment_items`] that do not render to the segments.
     pub fn segments(&self) -> Result<Vec<&str>, FrontierError> {
-        if self.segment_boundaries.is_empty() {
-            return Ok(vec![&self.prompt]);
-        }
         let mut previous = 0usize;
         for &boundary in &self.segment_boundaries {
             if boundary <= previous || boundary >= self.prompt.len() {
@@ -910,7 +955,58 @@ impl FrontierQuote {
             start = boundary;
         }
         segments.push(&self.prompt[start..]);
+        // Roles that do not line up with the segments would put an item's
+        // text under its neighbour's role, and the blocks would still rejoin.
+        if !self.segment_roles.is_empty() && self.segment_roles.len() != segments.len() {
+            return Err(FrontierError::MalformedQuote(format!(
+                "{} segment roles for {} segments",
+                self.segment_roles.len(),
+                segments.len()
+            )));
+        }
+        self.check_segment_items(&segments)?;
         Ok(segments)
+    }
+
+    /// Refuse [`Self::segment_items`] unless each item renders to its segment.
+    ///
+    /// A client builds `tool_use` and `tool_result` blocks from the items, not
+    /// from the text. That is not a second rendering only because each item is
+    /// first proved to render to the bytes the turn id and the block hashes
+    /// were computed over. The last segment may be longer than its item's
+    /// render: the engine appends a handoff note to the end of the prompt.
+    fn check_segment_items(&self, segments: &[&str]) -> Result<(), FrontierError> {
+        if self.segment_items.is_empty() {
+            return Ok(());
+        }
+        // Two sources for the roles could disagree, and nothing says which wins.
+        if !self.segment_roles.is_empty() {
+            return Err(FrontierError::MalformedQuote(
+                "a quote carries both segment roles and segment items".into(),
+            ));
+        }
+        if self.segment_items.len() != segments.len() {
+            return Err(FrontierError::MalformedQuote(format!(
+                "{} segment items for {} segments",
+                self.segment_items.len(),
+                segments.len()
+            )));
+        }
+        let last = segments.len() - 1;
+        for (index, (segment, item)) in segments.iter().zip(&self.segment_items).enumerate() {
+            let render = item.render();
+            let matches = if index == last {
+                segment.starts_with(&render)
+            } else {
+                *segment == render
+            };
+            if !matches {
+                return Err(FrontierError::MalformedQuote(format!(
+                    "segment item {index} does not render to its segment"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::tools`] and [`Self::tool_choice`], shaped for the dialect
@@ -1560,6 +1656,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "claude".into(),
             wire_protocol: WireProtocol::AnthropicMessages,
+            message_layout: MessageLayout::Single,
             cache_model: CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
             pricing: ProviderPricing {
                 input_per_mtok_usd: 3.0,
@@ -1778,6 +1875,8 @@ mod tests {
             session_id: None,
             thread_id: None,
             segment_boundaries: Vec::new(),
+            segment_roles: Vec::new(),
+            segment_items: Vec::new(),
             prompt_cache_key: "sess_x".into(),
             expected_output_tokens: None,
             output_token_cap: None,

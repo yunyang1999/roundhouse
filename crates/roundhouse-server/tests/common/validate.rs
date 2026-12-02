@@ -58,6 +58,7 @@ pub fn judge_spec() -> FrontierModelSpec {
         provider: "judgeco".into(),
         model: "reviewer-1".into(),
         wire_protocol: roundhouse_fleet::WireProtocol::AnthropicMessages,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: roundhouse_core::routing::CacheModel::Deterministic { ttl_ms: 5 * MINUTE },
         pricing: roundhouse_core::routing::ProviderPricing {
             input_per_mtok_usd: 1.0,

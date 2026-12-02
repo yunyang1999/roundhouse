@@ -36,6 +36,7 @@ fn chat_completions_catalog() -> StaticFrontierCatalog {
         provider: "openai".into(),
         model: "gpt-x".into(),
         wire_protocol: WireProtocol::OpenAiChatCompletions,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 300_000 },
         pricing: ProviderPricing {
             input_per_mtok_usd: 2.5,
@@ -71,6 +72,8 @@ fn quote_as_the_engine_builds_it(catalog: &StaticFrontierCatalog) -> FrontierQuo
         // The engine fills these from `ContextAssembler::rendered_with_boundaries`;
         // this fixture's prompt is one item, which is exactly the empty case.
         segment_boundaries: Vec::new(),
+        segment_roles: Vec::new(),
+        segment_items: Vec::new(),
         prompt_cache_key: "sess_finding1".into(),
         expected_output_tokens: Some(512),
         // No client declared a ceiling on these fixtures, which is what

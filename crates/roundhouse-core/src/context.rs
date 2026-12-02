@@ -33,7 +33,7 @@ use dynamo_kv_router::protocols::{
 };
 use dynamo_tokens::SequenceHash;
 
-use crate::item::Item;
+use crate::item::{Item, Role};
 
 /// Minimal tokenizer seam.
 ///
@@ -279,6 +279,16 @@ impl<T: Tokenizer> ContextAssembler<T> {
         (rendered, boundaries)
     }
 
+    /// Each item's role, one per segment [`Self::rendered_with_boundaries`]
+    /// describes and in the same order.
+    ///
+    /// Read off the items rather than parsed back out of the render, so a
+    /// client grouping segments by role does not re-derive anything from the
+    /// text it is slicing.
+    pub fn item_roles(&self) -> Vec<Role> {
+        self.items.iter().map(|item| item.role).collect()
+    }
+
     pub fn buffer(&self) -> &TokenBuffer {
         &self.buffer
     }
@@ -440,6 +450,68 @@ mod tests {
             "and each segment is exactly one item's render"
         );
         assert!(boundaries.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    /// **One role per segment, in segment order.** A client that groups the
+    /// segments into messages by role reads these two accessors side by side,
+    /// so a role list one short, or shifted by one, would put an item's text
+    /// under its neighbour's role and still rejoin byte-exactly.
+    #[test]
+    fn item_roles_line_up_with_the_segments_the_boundaries_cut() {
+        let mut assembler = ContextAssembler::new(ByteTokenizer, BLOCK);
+        let items = [
+            Item::system_text("you are a careful assistant"),
+            Item {
+                role: Role::Developer,
+                content: ItemContent::Text {
+                    text: "prefer small diffs".into(),
+                },
+                response_id: None,
+            },
+            Item::user_text("first question"),
+            Item {
+                role: Role::Assistant,
+                content: ItemContent::ToolCall {
+                    call_id: "call_1".into(),
+                    name: "grep".into(),
+                    arguments: "{}".into(),
+                    namespace: None,
+                },
+                response_id: None,
+            },
+            Item {
+                role: Role::Tool,
+                content: ItemContent::ToolResult {
+                    call_id: "call_1".into(),
+                    output: "3 hits".into(),
+                },
+                response_id: None,
+            },
+            Item::assistant_text("first answer", ResponseId::new("r1")),
+            Item::user_text("¿segunda pregunta?"),
+        ];
+        for item in items.clone() {
+            assembler.push(item);
+        }
+
+        let (rendered, boundaries) = assembler.rendered_with_boundaries();
+        let roles = assembler.item_roles();
+        assert_eq!(roles.len(), boundaries.len() + 1);
+        assert_eq!(
+            roles,
+            items.iter().map(|item| item.role).collect::<Vec<_>>()
+        );
+
+        let mut start = 0;
+        for (index, role) in roles.iter().enumerate() {
+            let end = boundaries.get(index).copied().unwrap_or(rendered.len());
+            let segment = &rendered[start..end];
+            assert!(
+                segment.starts_with(&format!("<|{}|>", role.as_str())),
+                "segment {index} is {segment:?} but its role is {role:?}"
+            );
+            start = end;
+        }
     }
 
     #[test]

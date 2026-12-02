@@ -36,7 +36,9 @@ use serde_json::Value;
 use roundhouse_core::metrics::{DEFAULT_CAPABILITY_BAND, MetricsConfig};
 use roundhouse_core::routing::LocalCapacityPrice;
 use roundhouse_fleet::anthropic_messages::CacheLifetime;
-use roundhouse_fleet::{CacheLifetimeError, FrontierModelSpec, StaticFrontierCatalog};
+use roundhouse_fleet::{
+    CacheLifetimeError, FrontierModelSpec, MessageLayout, StaticFrontierCatalog, WireProtocol,
+};
 
 use crate::engine::{DEFAULT_FLEET_QUOTE_DEADLINE_MS, DEFAULT_LOCAL_BASE_TTFT_MS, EngineConfig};
 
@@ -357,6 +359,23 @@ pub enum CatalogError {
         max_ttl_ms: u64,
         default_ttl_ms: u64,
     },
+    /// A `message_layout` other than `single` on a dialect whose client never
+    /// reads it.
+    ///
+    /// Only the Messages client groups blocks into messages or sends tool
+    /// blocks. Anywhere else the setting would load, change nothing, and leave
+    /// the operator believing it was on.
+    #[error(
+        "catalog `{path}`: `{model}` sets `message_layout: {layout}` on `{wire_protocol}`, \
+         and only `anthropic_messages` requests are laid out by message. Remove the line \
+         or set it to `single`"
+    )]
+    MessageLayoutIgnored {
+        path: String,
+        model: String,
+        wire_protocol: &'static str,
+        layout: &'static str,
+    },
     #[error("catalog `{path}`: `{model}` has {field} = {value}, but {expected}")]
     InvalidValue {
         path: String,
@@ -575,6 +594,28 @@ impl CatalogConfig {
                 }
             }
             unit_interval(path, &label, "quality_prior", spec.quality_prior)?;
+
+            // Only the Messages client reads the layout. No wildcard, so a
+            // dialect added later has to decide whether it honours one.
+            let reads_layout = match spec.wire_protocol {
+                WireProtocol::AnthropicMessages => true,
+                WireProtocol::OpenAiResponses | WireProtocol::OpenAiChatCompletions => false,
+            };
+            // No wildcard here either, so a new layout has to say whether
+            // it is a no-op elsewhere.
+            let layout = match spec.message_layout {
+                MessageLayout::Single => None,
+                MessageLayout::PerRole => Some("per_role"),
+                MessageLayout::ToolBlocks => Some("tool_blocks"),
+            };
+            if let Some(layout) = layout.filter(|_| !reads_layout) {
+                return Err(CatalogError::MessageLayoutIgnored {
+                    path: path.to_string(),
+                    model: label.clone(),
+                    wire_protocol: spec.wire_protocol.wire_name(),
+                    layout,
+                });
+            }
 
             // `requested_cache_lifetime` is the one place "which deterministic
             // TTLs Anthropic's wire can spell, and how far an automatic decay

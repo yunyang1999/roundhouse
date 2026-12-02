@@ -100,6 +100,8 @@ fn quote() -> FrontierQuote {
         wire_protocol: WireProtocol::AnthropicMessages,
         prompt: "<|user|>how many tokens did that turn bill?".into(),
         segment_boundaries: Vec::new(),
+        segment_roles: Vec::new(),
+        segment_items: Vec::new(),
         session_id: None,
         thread_id: None,
         prompt_cache_key: "sess_usage_contract".into(),

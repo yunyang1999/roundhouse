@@ -34,7 +34,7 @@ Any other key stops the load. `local_quality` values, `default_local_quality`, a
 
 ## Model entries
 
-Each entry in `models` is one hosted target, identified by the pair `(provider, model)`. All fields are required.
+Each entry in `models` is one hosted target, identified by the pair `(provider, model)`. All fields are required except `message_layout`.
 
 | Field | Meaning |
 |---|---|
@@ -42,6 +42,7 @@ Each entry in `models` is one hosted target, identified by the pair `(provider, 
 | `model` | The provider's own model id. Write the full id. |
 | `wire_protocol` | The dialect this target speaks. See [Dialects](#dialects). |
 | `cache_model` | How the router predicts this target's prompt cache. See [Cache model](#cache-model). |
+| `message_layout` | Optional. How a Messages request is laid out: `single` (default), `per_role`, or `tool_blocks`. See [Message layout on Anthropic Messages](#message-layout-on-anthropic-messages). |
 | `pricing` | Four prices, in US dollars per million tokens. See [Pricing](#pricing). |
 | `quality_prior` | Relative capability, `0.0..=1.0`. It is configuration, not measurement. |
 | `base_ttft_ms` | Latency floor before any prefill: network plus queueing. |
@@ -98,6 +99,31 @@ The Anthropic wire has two cache lifetimes: five minutes with no `ttl` field, an
 A refused entry would let the ledger model a cache as warm for longer than the wire asks, such as ten minutes against five. The router would then price hits that never happen. The rules apply to every `anthropic_messages` entry, including a gateway that fronts Messages.
 
 Roundhouse gives the client's tool cache markers the lifetime of its conversation markers, because a shorter marker must not come before a longer one.
+
+### Message layout on Anthropic Messages
+
+Roundhouse rebuilds each prompt from its log and sends one block per log item. `message_layout` sets where the message boundaries fall and how a tool call is sent.
+
+| `message_layout` | Request body |
+|---|---|
+| `single` (default) | One user message that holds every block. Every block is text. |
+| `per_role` | The same text blocks, with a new message wherever the role changes. Assistant items go in `assistant` messages. All other items, system and developer items included, go in `user` messages. |
+| `tool_blocks` | The `per_role` body, except that an earlier tool call is a `tool_use` block and its result is a `tool_result` block. |
+
+The blocks, their order, and their cache markers are the same in all three layouts. The text of a block is the same too. Only the tool calls and tool results of `tool_blocks` differ.
+
+Use `per_role` for a provider whose cache matches whole messages. Such a cache reads an entry only when the message list of the earlier request is a prefix of the new one. One message that grows each turn never matches, so every turn bills at the full input rate. Hunyuan on Tencent TokenHub behaves this way. See [Measurements](../operations/measurements.md#message-layout-and-cache-reads-on-tencent-tokenhub).
+
+Use `tool_blocks` when the model also needs real tool blocks. The two text layouts show an earlier tool call to the model as text, and some models then write malformed tool calls. On `hy4`, one request gave a malformed call in 15 of 30 answers on `single`, in 24 of 30 on `per_role`, and in none of 30 with tool blocks. `hy4-flash` gave none in any layout. Each malformed call costs one more request, so count them on the model before you choose a layout. `tool_blocks` reads a whole-message cache as `per_role` does. See [Malformed tool calls on `hy4`](../operations/measurements.md#malformed-tool-calls-on-hy4).
+
+A request falls back when its layout cannot hold the conversation:
+
+- On a `per_role` or `tool_blocks` entry, a request whose first or last item is an assistant item uses the `single` body. The Messages API wants a user message first, and a last assistant message is a prefill, which some models refuse.
+- On a `tool_blocks` entry, a request uses the `per_role` body when a tool call and its result do not pair up as the Messages API requires, when the arguments of a call are not a JSON object, or when a call id is empty or holds a character other than a letter, a digit, `_`, or `-`. A request never mixes real tool blocks and text tool calls.
+
+Thinking blocks and blocks that Roundhouse does not model stay text in every layout.
+
+`per_role` or `tool_blocks` on an entry of another dialect stops the load, because only the Messages client reads the field. `single` stays the default because it is the layout that was run against Anthropic's own endpoint.
 
 ### Identity rules
 

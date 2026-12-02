@@ -570,6 +570,8 @@ mod tests {
             // Deliberately populated even though this client ignores it -- see
             // `the_segment_structure_does_not_reach_the_responses_wire`.
             segment_boundaries: vec![8, 20],
+            segment_roles: Vec::new(),
+            segment_items: Vec::new(),
             prompt_cache_key: "sess_openai".into(),
             expected_output_tokens: Some(512),
             // No client declared a ceiling on these fixtures, which is what

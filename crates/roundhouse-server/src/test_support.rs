@@ -149,6 +149,7 @@ pub fn frontier_spec(
         provider: provider.to_string(),
         model: model.to_string(),
         wire_protocol,
+        message_layout: roundhouse_fleet::MessageLayout::Single,
         cache_model: CacheModel::Deterministic { ttl_ms: 5 * 60_000 },
         pricing: ProviderPricing {
             input_per_mtok_usd: 3.0,

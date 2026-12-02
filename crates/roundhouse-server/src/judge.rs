@@ -652,6 +652,8 @@ impl<T: Tokenizer + Clone> FleetJudge<T> {
             prompt: prepared.text,
             // Messages can mark the system prefix without marking the brief.
             segment_boundaries: prepared.boundaries,
+            segment_roles: Vec::new(),
+            segment_items: Vec::new(),
             // The conversation's own marker history belongs to a different prompt.
             previous_marker: roundhouse_fleet::PreviousMarker::Unmarked,
             // The judge and turn path use the same target lifetime source.
