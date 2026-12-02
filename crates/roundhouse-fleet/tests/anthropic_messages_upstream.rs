@@ -291,6 +291,7 @@ fn quote(credential: TurnCredential) -> FrontierQuote {
         // rather than the degenerate single-block one.
         segment_boundaries: vec!["<|system|>be brief".len()],
         segment_roles: Vec::new(),
+        segment_items: Vec::new(),
         session_id: None,
         thread_id: None,
         prompt_cache_key: "sess_anthropic_upstream".into(),
@@ -478,6 +479,91 @@ async fn a_per_role_quote_arrives_as_one_message_per_role_run() {
         messages[1]["content"][0]["cache_control"]["type"], "ephemeral",
         "{body}"
     );
+}
+
+/// **The tool-blocks layout is what goes over the socket**: the earlier call
+/// and its result arrive as real `tool_use` and `tool_result` blocks, every
+/// other block as its canonical slice.
+#[tokio::test]
+async fn a_tool_blocks_quote_arrives_with_real_tool_use_and_tool_result_blocks() {
+    use roundhouse_core::context::{ByteTokenizer, ContextAssembler};
+    use roundhouse_core::item::{Item, ItemContent, Role};
+
+    let (base, upstream) = Upstream::spawn(Behaviour::Stream(SSE_BODY)).await;
+    let client = AnthropicMessagesClient::with_bases(&base, &base).unwrap();
+    let mut assembler = ContextAssembler::new(ByteTokenizer, 16);
+    for item in [
+        Item::system_text("be brief"),
+        Item::user_text("grep for lex"),
+        Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+        Item {
+            role: Role::Tool,
+            content: ItemContent::ToolResult {
+                call_id: "call_1".into(),
+                output: "3 hits".into(),
+            },
+            response_id: None,
+        },
+        Item::user_text("thanks"),
+    ] {
+        assembler.push(item);
+    }
+    let (prompt, segment_boundaries) = assembler.rendered_with_boundaries();
+    let quote = FrontierQuote {
+        prompt,
+        segment_boundaries,
+        segment_items: assembler.items().to_vec(),
+        ..quote(stored())
+    };
+    let segments: Vec<String> = quote
+        .segments()
+        .expect("the assembler's own boundaries")
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+
+    drain(client.execute(&quote).await.unwrap()).await.unwrap();
+
+    let body: serde_json::Value =
+        serde_json::from_str(&upstream.bodies.lock().unwrap()[0]).expect("the body is JSON");
+    assert_eq!(
+        body["messages"],
+        serde_json::json!([
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": segments[0] },
+                    { "type": "text", "text": segments[1] },
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "grep",
+                    "input": { "pattern": "lex" },
+                }],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": "3 hits",
+                        "is_error": false,
+                        // The penultimate block of the flat sequence, as in
+                        // every layout.
+                        "cache_control": { "type": "ephemeral" },
+                    },
+                    { "type": "text", "text": segments[4] },
+                ],
+            },
+        ]),
+        "upstream saw: {body}"
+    );
+    assert!(body.get("system").is_none(), "{body}");
 }
 
 /// **The agentic turn, end to end over a socket: tools out, a call back.**

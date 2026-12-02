@@ -73,6 +73,7 @@ fn quote_as_the_engine_builds_it(catalog: &StaticFrontierCatalog) -> FrontierQuo
         // this fixture's prompt is one item, which is exactly the empty case.
         segment_boundaries: Vec::new(),
         segment_roles: Vec::new(),
+        segment_items: Vec::new(),
         prompt_cache_key: "sess_finding1".into(),
         expected_output_tokens: Some(512),
         // No client declared a ceiling on these fixtures, which is what

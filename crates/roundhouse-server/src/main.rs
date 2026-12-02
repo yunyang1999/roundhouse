@@ -1411,6 +1411,7 @@ mod tests {
                 prompt: "hi".into(),
                 segment_boundaries: Vec::new(),
                 segment_roles: Vec::new(),
+                segment_items: Vec::new(),
                 previous_marker: roundhouse_fleet::PreviousMarker::Unmarked,
                 cache_lifetime: roundhouse_fleet::anthropic_messages::CacheLifetime::Default,
                 session_id: None,

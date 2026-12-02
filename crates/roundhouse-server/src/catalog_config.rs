@@ -359,13 +359,14 @@ pub enum CatalogError {
         max_ttl_ms: u64,
         default_ttl_ms: u64,
     },
-    /// `message_layout: per_role` on a dialect whose client never reads it.
+    /// A `message_layout` other than `single` on a dialect whose client never
+    /// reads it.
     ///
-    /// Only the Messages client groups blocks into messages. Anywhere else the
-    /// setting would load, change nothing, and leave the operator believing
-    /// the provider's message-level cache was being fed.
+    /// Only the Messages client groups blocks into messages or sends tool
+    /// blocks. Anywhere else the setting would load, change nothing, and leave
+    /// the operator believing it was on.
     #[error(
-        "catalog `{path}`: `{model}` sets `message_layout: per_role` on `{wire_protocol}`, \
+        "catalog `{path}`: `{model}` sets `message_layout: {layout}` on `{wire_protocol}`, \
          and only `anthropic_messages` requests are laid out by message. Remove the line \
          or set it to `single`"
     )]
@@ -373,6 +374,7 @@ pub enum CatalogError {
         path: String,
         model: String,
         wire_protocol: &'static str,
+        layout: &'static str,
     },
     #[error("catalog `{path}`: `{model}` has {field} = {value}, but {expected}")]
     InvalidValue {
@@ -599,11 +601,19 @@ impl CatalogConfig {
                 WireProtocol::AnthropicMessages => true,
                 WireProtocol::OpenAiResponses | WireProtocol::OpenAiChatCompletions => false,
             };
-            if spec.message_layout == MessageLayout::PerRole && !reads_layout {
+            // No wildcard here either, so a new layout has to say whether
+            // it is a no-op elsewhere.
+            let layout = match spec.message_layout {
+                MessageLayout::Single => None,
+                MessageLayout::PerRole => Some("per_role"),
+                MessageLayout::ToolBlocks => Some("tool_blocks"),
+            };
+            if let Some(layout) = layout.filter(|_| !reads_layout) {
                 return Err(CatalogError::MessageLayoutIgnored {
                     path: path.to_string(),
                     model: label.clone(),
                     wire_protocol: spec.wire_protocol.wire_name(),
+                    layout,
                 });
             }
 

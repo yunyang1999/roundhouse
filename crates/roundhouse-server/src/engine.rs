@@ -3111,8 +3111,15 @@ impl<S: SessionStore, T: Tokenizer + Clone + 'static> Engine<S, T> {
             // other quote keeps the one-message body. Read off the same
             // assembler as the boundaries, one per segment.
             segment_roles: match spec.message_layout {
-                MessageLayout::Single => Vec::new(),
+                MessageLayout::Single | MessageLayout::ToolBlocks => Vec::new(),
                 MessageLayout::PerRole => assembler.item_roles(),
+            },
+            // Items only for a target that sends tool blocks; they carry
+            // their own roles. The client checks each renders to its
+            // segment before it builds a block from it.
+            segment_items: match spec.message_layout {
+                MessageLayout::Single | MessageLayout::PerRole => Vec::new(),
+                MessageLayout::ToolBlocks => assembler.items().to_vec(),
             },
             // **Where the *previous* request to this same target put
             // its marker**, so a client whose provider only looks a

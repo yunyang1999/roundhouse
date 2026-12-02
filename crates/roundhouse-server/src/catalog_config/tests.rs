@@ -438,6 +438,41 @@ fn the_per_role_layout_on_a_dialect_that_ignores_it_is_refused() {
     }
 }
 
+#[test]
+fn a_messages_entry_may_ask_for_the_tool_blocks_layout() {
+    let config = CatalogConfig::from_json(
+        &one_laid_out_entry("anthropic_messages", r#""message_layout": "tool_blocks","#),
+        "test",
+    )
+    .expect("the Messages client reads the layout");
+    assert_eq!(
+        config.catalog().models()[0].message_layout,
+        MessageLayout::ToolBlocks
+    );
+}
+
+/// The same refusal as for `per_role`: only the Messages client sends tool
+/// blocks, so `tool_blocks` elsewhere would load and change nothing.
+#[test]
+fn the_tool_blocks_layout_on_a_dialect_that_ignores_it_is_refused() {
+    for dialect in ["openai_responses", "openai_chat_completions"] {
+        let error = CatalogConfig::from_json(
+            &one_laid_out_entry(dialect, r#""message_layout": "tool_blocks","#),
+            "test",
+        )
+        .expect_err(&format!("`tool_blocks` does nothing on {dialect}"));
+        assert!(
+            matches!(&error, CatalogError::MessageLayoutIgnored { model, wire_protocol, .. }
+                if model == "tokenhub/hy4-flash" && *wire_protocol == dialect),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("tool_blocks"),
+            "the refusal names the layout the file set: {error}"
+        );
+    }
+}
+
 /// One minimal entry, parameterized on whatever local section is under
 /// test, so a refusal below is unambiguously about the local numbers.
 fn with_local_section(local: &str) -> String {

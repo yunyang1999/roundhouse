@@ -121,7 +121,7 @@ Reading: the routing decision is almost free. The cost is buffering, parsing, an
 
 ## Message layout and cache reads on Tencent TokenHub
 
-This measurement shows what a provider's prompt cache reads under the two message layouts of the Messages client. Roundhouse was in the request path. See [Message layout on Anthropic Messages](../guides/catalog.md#message-layout-on-anthropic-messages) for the setting.
+This measurement shows what a provider's prompt cache reads under the message layouts of the Messages client, and what one model does with earlier tool calls that it reads as text. Roundhouse was in the request path. See [Message layout on Anthropic Messages](../guides/catalog.md#message-layout-on-anthropic-messages) for the setting.
 
 Source: runs on 2026-11-28 and 2026-11-29 against Roundhouse at `4a0ea46` with the `message_layout` change applied. The recording proxy and the replay script are not in this tree.
 
@@ -138,7 +138,7 @@ Setup:
 
 ### Replay of one recorded session
 
-The three request bodies of one session, sent on the `single` layout, were replayed against each model in both layouts. The `per_role` replay holds the same blocks in the same order, split into a new message where the wire role changes. Each replay changed a few bytes of the first block, so that it did not read the cache of the replay before it.
+The three request bodies of one session, sent on the `single` layout, were replayed against each model in the `single` and `per_role` layouts. The `per_role` replay holds the same blocks in the same order, split into a new message where the wire role changes. Each replay changed a few bytes of the first block, so that it did not read the cache of the replay before it.
 
 | Model | Layout | Messages in request 2 and 3 | Cache read, request 2 | Cache read, request 3 |
 |---|---|---|---|---|
@@ -162,30 +162,37 @@ Two control sessions sent to Hunyuan without Roundhouse agree with this. Three t
 
 ### Live runs of the task
 
-Each row is one run of the workload. The token counts are sums over the requests of the run, as the provider reported them. Every run fixed the bug. The `single` rows are from 2026-11-28 and the other rows from 2026-11-29. A direct run is Claude Code against TokenHub with no Roundhouse.
+Each row is one run of the workload. The token counts are sums over the requests of the run, as the provider reported them. Every run fixed the bug. The `single` rows are from 2026-11-28 and the other rows from 2026-11-29. A direct run is Claude Code against TokenHub with no Roundhouse. A refused tool call is one that the client answered with an input validation error, because the input did not fit the schema of the tool.
 
-| Model | Path | Requests | Input tokens not from cache | Cache-read tokens | Output tokens | Cached share of input |
-|---|---|---|---|---|---|---|
-| `hy4-flash` | Roundhouse, `single` | 3 | 39,071 | 768 | 822 | 1.9% |
-| `hy4-flash` | Roundhouse, `per_role` | 5 | 14,589 | 52,608 | 602 | 78.3% |
-| `hy4-flash` | Direct | 5 | 13,842 | 52,224 | 755 | 79.0% |
-| `hy4` | Roundhouse, `single` | 3 | 38,713 | 1,216 | 2,432 | 3.0% |
-| `hy4` | Roundhouse, `per_role` | 8 | 14,388 | 95,808 | 4,691 | 86.9% |
-| `hy4` | Direct | 3 | 13,936 | 26,816 | 2,499 | 65.8% |
+| Model | Path | Requests | Input tokens not from cache | Cache-read tokens | Output tokens | Cached share of input | Refused tool calls |
+|---|---|---|---|---|---|---|---|
+| `hy4-flash` | Roundhouse, `single` | 3 | 39,071 | 768 | 822 | 1.9% | 0 |
+| `hy4-flash` | Roundhouse, `per_role` | 5 | 14,589 | 52,608 | 602 | 78.3% | 0 |
+| `hy4-flash` | Roundhouse, `tool_blocks` | 3 | 13,943 | 25,600 | 566 | 64.7% | 0 |
+| `hy4-flash` | Direct | 5 | 13,842 | 52,224 | 755 | 79.0% | 0 |
+| `hy4` | Roundhouse, `single` | 3 | 38,713 | 1,216 | 2,432 | 3.0% | 0 |
+| `hy4` | Roundhouse, `per_role` | 8 | 14,388 | 95,808 | 4,691 | 86.9% | 2 |
+| `hy4` | Roundhouse, `tool_blocks`, run 1 | 3 | 14,016 | 25,728 | 2,342 | 64.7% | 0 |
+| `hy4` | Roundhouse, `tool_blocks`, run 2 | 5 | 13,365 | 53,440 | 2,022 | 80.0% | 0 |
+| `hy4` | Roundhouse, `tool_blocks`, run 3 | 3 | 13,249 | 26,432 | 2,816 | 66.6% | 0 |
+| `hy4` | Direct | 3 | 13,936 | 26,816 | 2,499 | 65.8% | 0 |
 
 Reading:
 
-- On `per_role`, every request after the first read the prefix that the request before it sent.
-- On `hy4-flash`, the `per_role` run and the direct run used almost the same tokens.
+- On `per_role` and on `tool_blocks`, every request after the first read the prefix that the request before it sent.
+- The cached share grows with the number of requests of a run, because each added request reads the whole prefix again. Compare the input tokens not from cache between rows, not the share.
+- On `hy4-flash`, the runs on `per_role` and `tool_blocks` and the direct run paid for almost the same input.
 - The `hy4` run on `per_role` needed 8 requests. Two of its tool calls were malformed, the client refused them, and the model had to call again. The next section measures that fault.
+- The three `hy4` runs on `tool_blocks` needed 3, 5, and 3 requests, and the client refused no tool call. They paid for about the same input as the direct run.
 
 ### Malformed tool calls on `hy4`
 
-In both layouts Roundhouse sends an earlier tool call as text: `<tool_call id="..." name="...">{...}</tool_call>`. One request of the `hy4` run above, the one whose answer held the first malformed call, was sent again many times in three layouts:
+In the `single` and `per_role` layouts Roundhouse sends an earlier tool call as text: `<tool_call id="..." name="...">{...}</tool_call>`. One request of the `hy4` run on `per_role` above, the one whose answer held the first malformed call, was sent again many times in four layouts:
 
 - `per_role`, as recorded: 5 messages.
 - `single`: the same blocks in one user message.
-- Structured: a `system` field and real `tool_use` and `tool_result` blocks. Roundhouse cannot send this layout. The replay script built it.
+- Tool blocks: as recorded, but each earlier tool call is a `tool_use` block and each tool result is a `tool_result` block. Every other block is unchanged. This is the body of the `tool_blocks` layout. The replay script built it.
+- Full structure: a `system` field, text without the `<|role|>` tags, and real `tool_use` and `tool_result` blocks. Roundhouse cannot send this layout. The replay script built it.
 
 Each request was streamed with the default sampling of the provider. A tool call counts as malformed when its input is not a JSON object, lacks a key that the tool schema requires, holds a key that the schema does not name, or names a tool that the request does not offer.
 
@@ -193,10 +200,12 @@ Each request was streamed with the default sampling of the provider. A tool call
 |---|---|---|---|
 | `hy4` | `per_role` | 30 | 24 |
 | `hy4` | `single` | 30 | 15 |
-| `hy4` | Structured | 30 | 0 |
+| `hy4` | Tool blocks | 30 | 0 |
+| `hy4` | Full structure | 30 | 0 |
 | `hy4-flash` | `per_role` | 10 | 0 |
 | `hy4-flash` | `single` | 10 | 0 |
-| `hy4-flash` | Structured | 10 | 0 |
+| `hy4-flash` | Tool blocks | 10 | 0 |
+| `hy4-flash` | Full structure | 10 | 0 |
 
 The malformed calls were of four kinds: a `Write` call without its `file_path`, input that held markup of the provider's own tool-call format (`<arg_key:...>`, `</arg_value:...>`), input that was not JSON, and a tool name that was text of the transcript, such as a call id.
 
@@ -204,16 +213,20 @@ Reading:
 
 - On `hy4`, the text form of earlier tool calls is enough to break the next tool call. It broke half of the answers on `single`, the default layout.
 - `per_role` made the fault more frequent on `hy4`: 24 of 30 answers against 15 of 30. The chance of a difference this large with no real effect is about 3% (Fisher's exact test).
-- Real blocks removed the fault.
+- Real tool blocks removed the fault, with the rest of the structure or without it. So the cause is the text form of the earlier tool calls. It is not the `<|role|>` tags and not the place of the system text.
+- With tool blocks the request still read the cache: 13,184 tokens from the second replay on, against 13,376 on `per_role`.
 - `hy4-flash` showed no fault in any layout.
 
 A second request of the same run, the one whose answer held the second malformed call, gave 1 malformed call in 10 answers on `per_role`. It was not sent in the other layouts.
+
+After `tool_blocks` was built, one request that Roundhouse sent on it was sent again 30 times on `hy4`: the third request of run 2 in the table above, with three earlier tool calls in it. No answer held a malformed tool call. The answers held 31 tool calls, all of them `Edit`, the tool whose calls were malformed on `per_role`.
 
 ### What these runs do not prove
 
 - There is one task, and one run for each row of the live table. The number of requests in a run changes from run to run.
 - The fault rates are for one or two points of one conversation. No rate over a whole task or a set of tasks was measured.
 - Whether `per_role` lowers or raises the cost of a solved task on `hy4` is not measured. It saves input tokens and adds requests.
+- The three `hy4` runs on `tool_blocks` hold 8 requests with earlier tool calls in them, all on one task. That is too few to give a fault rate for `tool_blocks`.
 - The cache rule of Hunyuan is inferred from these runs. It was not read from a provider document.
 - One of three `per_role` replays on `kimi-k3.1-pro` read 256 tokens on request 3. The other two read 12,544.
 - Nothing here was run against Anthropic's own endpoint.

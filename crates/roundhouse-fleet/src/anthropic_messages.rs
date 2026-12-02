@@ -61,7 +61,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 
 use roundhouse_core::control::TurnCredential;
-use roundhouse_core::item::Role;
+use roundhouse_core::item::{Item, ItemContent, Role};
 use roundhouse_core::routing::Target;
 
 use crate::frontier::{
@@ -317,12 +317,34 @@ pub(crate) fn marker_placement(quote: &FrontierQuote) -> Result<MarkerPlacement,
 /// developer items stay in place as user-side blocks rather than moving to the
 /// top-level `system` field: a system item in mid-log must not jump ahead of
 /// earlier user items. The per-role layout moves message boundaries and
-/// nothing else.
+/// nothing else; the tool-blocks layout also changes the form of tool calls
+/// and tool results, and of nothing else.
 fn wire_role(role: Role) -> MessageRole {
     match role {
         Role::Assistant => MessageRole::Assistant,
         Role::System | Role::Developer | Role::User | Role::Tool => MessageRole::User,
     }
+}
+
+/// Whether a conversation of these wire roles may go out as several messages.
+///
+/// Only when the first and last messages are both user-side. The API wants a
+/// user message first, and a trailing assistant message is a prefill some
+/// models refuse; either way the one-message body is the safe answer.
+fn user_ends(wire: &[MessageRole]) -> bool {
+    wire.first() == Some(&MessageRole::User) && wire.last() == wire.first()
+}
+
+/// One message per run of blocks with the same wire role.
+fn group(blocks: impl IntoIterator<Item = (MessageRole, ContentBlock)>) -> Vec<InputMessage> {
+    let mut messages: Vec<InputMessage> = Vec::new();
+    for (role, block) in blocks {
+        match messages.last_mut() {
+            Some(message) if message.role == role => message.content.push(block),
+            _ => messages.push(InputMessage::new(role, vec![block])),
+        }
+    }
+    messages
 }
 
 /// `blocks` grouped into messages: one user message holding them all, or, when
@@ -331,26 +353,158 @@ fn wire_role(role: Role) -> MessageRole {
 ///
 /// Only the message boundaries move. The blocks, their order and their markers
 /// are the caller's, so a marker placed over the flat sequence lands on the
-/// same block either way.
-///
-/// The per-role layout applies only when the first and last messages are both
-/// user-side. The API wants a user message first, and a trailing assistant
-/// message is a prefill some models refuse; either way the one-message body is
-/// the safe answer.
+/// same block either way. The per-role layout applies only between two
+/// user-side ends; see [`user_ends`].
 fn lay_out(blocks: Vec<ContentBlock>, roles: &[Role]) -> Vec<InputMessage> {
     let wire: Vec<MessageRole> = roles.iter().copied().map(wire_role).collect();
-    let user_ends = wire.first() == Some(&MessageRole::User) && wire.last() == wire.first();
-    if !user_ends {
+    if !user_ends(&wire) {
         return vec![InputMessage::new(MessageRole::User, blocks)];
     }
-    let mut messages: Vec<InputMessage> = Vec::new();
-    for (block, role) in blocks.into_iter().zip(wire) {
-        match messages.last_mut() {
-            Some(message) if message.role == role => message.content.push(block),
-            _ => messages.push(InputMessage::new(role, vec![block])),
+    group(wire.into_iter().zip(blocks))
+}
+
+/// Whether `id` can name a `tool_use` or `tool_result` block.
+///
+/// Anthropic's endpoint is reported to answer an id outside `[A-Za-z0-9_-]`
+/// with a 400. The pattern is quoted in error messages other clients have
+/// published; it is not in the pinned spec.
+fn is_tool_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// The per-role messages with each tool call a `tool_use` block and each tool
+/// result a `tool_result` block, or `None` when the conversation cannot be
+/// said that way.
+///
+/// `segments` and `items` are the ones [`FrontierQuote::segments`] proved to
+/// agree, so every other item goes out as its canonical slice and a marker
+/// planned for index `i` rides block `i` whatever its type. `None` means the
+/// caller sends the text body, whole: a call sent as a block with its result
+/// as text, or the reverse, is a pairing the API rejects.
+fn lay_out_tool_blocks(
+    segments: &[&str],
+    items: &[Item],
+    marker: impl Fn(usize) -> Option<CacheControl>,
+) -> Option<Vec<InputMessage>> {
+    let wire: Vec<MessageRole> = items.iter().map(|item| wire_role(item.role)).collect();
+    if !user_ends(&wire) {
+        return None;
+    }
+    let mut blocks = Vec::with_capacity(segments.len() + 1);
+    for (index, ((segment, item), role)) in segments.iter().zip(items).zip(wire).enumerate() {
+        match &item.content {
+            ItemContent::ToolCall {
+                call_id,
+                name,
+                arguments,
+                namespace: _,
+            } => {
+                // The wire wants an object; anything else cannot be a block.
+                let input = serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .filter(Value::is_object)?;
+                if !is_tool_id(call_id) {
+                    return None;
+                }
+                blocks.push((
+                    role,
+                    ContentBlock::ToolUse {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        input,
+                        cache_control: marker(index),
+                        extra: Extra::new(),
+                    },
+                ));
+            }
+            ItemContent::ToolResult { call_id, output } => {
+                if !is_tool_id(call_id) {
+                    return None;
+                }
+                blocks.push((
+                    role,
+                    ContentBlock::ToolResult {
+                        tool_use_id: call_id.clone(),
+                        content: Value::String(output.clone()),
+                        is_error: false,
+                        cache_control: marker(index),
+                        extra: Extra::new(),
+                    },
+                ));
+                // Only the last segment can be longer than its render: the
+                // handoff note the engine appends. It must not be lost.
+                if index + 1 == segments.len() {
+                    let note = &segment[item.render().len()..];
+                    if !note.is_empty() {
+                        blocks.push((role, ContentBlock::text(note)));
+                    }
+                }
+            }
+            ItemContent::Text { .. }
+            | ItemContent::Thinking { .. }
+            | ItemContent::RedactedThinking { .. }
+            | ItemContent::Opaque { .. } => blocks.push((
+                role,
+                ContentBlock::Text {
+                    text: (*segment).to_string(),
+                    cache_control: marker(index),
+                    extra: Extra::new(),
+                },
+            )),
         }
     }
-    messages
+    let messages = group(blocks);
+    tool_blocks_pair(&messages).then_some(messages)
+}
+
+/// Whether every `tool_result` answers the assistant message right before
+/// it, the way the API checks.
+///
+/// A `tool_use` only in an assistant message and a `tool_result` only in a
+/// user one; a user message's results lead it, and their ids are exactly the
+/// `tool_use` ids of the assistant message before it, each once. The first
+/// message has nothing to answer.
+fn tool_blocks_pair(messages: &[InputMessage]) -> bool {
+    let mut asked: Vec<&str> = Vec::new();
+    for message in messages {
+        let mut uses = Vec::new();
+        let mut results = Vec::new();
+        for block in &message.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => uses.push(id.as_str()),
+                ContentBlock::ToolResult { tool_use_id, .. } => results.push(tool_use_id.as_str()),
+                _ => {}
+            }
+        }
+        match message.role {
+            MessageRole::Assistant => {
+                if !results.is_empty() {
+                    return false;
+                }
+                asked = uses;
+            }
+            MessageRole::User => {
+                let leading = message
+                    .content
+                    .iter()
+                    .take_while(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                    .count();
+                if !uses.is_empty() || leading != results.len() {
+                    return false;
+                }
+                let mut expected = std::mem::take(&mut asked);
+                expected.sort_unstable();
+                results.sort_unstable();
+                if results != expected || results.windows(2).any(|pair| pair[0] == pair[1]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Executes turns against an Anthropic-Messages upstream.
@@ -542,22 +696,35 @@ impl AnthropicMessagesClient {
         // target, so a longer lifetime on one of them would leave the router
         // pricing warmth the other marker had already let expire.
         let control = || lifetime.control();
-        let content: Vec<ContentBlock> = segments
-            .iter()
-            .enumerate()
-            .map(|(index, text)| ContentBlock::Text {
-                text: (*text).to_string(),
-                cache_control: plan.contains(index).then(control),
-                extra: Extra::new(),
-            })
-            .collect();
-        // `expect` and not a `?`: these are owned `String`s and a fixed struct,
-        // so the only way this fails is a serde bug. Routing it through
-        // `FrontierError::Upstream` would be worse than a panic, because that
-        // arm is the one the redaction path scrubs an *upstream's* words out of
-        // — putting our own sentences in it makes the arm mean two things.
-        let messages = serde_json::to_value(lay_out(content, &quote.segment_roles))
-            .expect("text blocks serialize");
+        let marker = |index: usize| plan.contains(index).then(control);
+        let text_blocks = || -> Vec<ContentBlock> {
+            segments
+                .iter()
+                .enumerate()
+                .map(|(index, text)| ContentBlock::Text {
+                    text: (*text).to_string(),
+                    cache_control: marker(index),
+                    extra: Extra::new(),
+                })
+                .collect()
+        };
+        let messages = if quote.segment_items.is_empty() {
+            lay_out(text_blocks(), &quote.segment_roles)
+        } else {
+            // Items carry the roles here; `segments()` refuses a quote with
+            // both. A conversation that cannot be said in tool blocks is
+            // sent as the per-role text.
+            let roles: Vec<Role> = quote.segment_items.iter().map(|item| item.role).collect();
+            lay_out_tool_blocks(&segments, &quote.segment_items, &marker)
+                .unwrap_or_else(|| lay_out(text_blocks(), &roles))
+        };
+        // `expect` and not a `?`: these are owned `String`s, JSON values and a
+        // fixed struct, so the only way this fails is a serde bug. Routing it
+        // through `FrontierError::Upstream` would be worse than a panic,
+        // because that arm is the one the redaction path scrubs an
+        // *upstream's* words out of — putting our own sentences in it makes
+        // the arm mean two things.
+        let messages = serde_json::to_value(messages).expect("blocks serialize");
 
         let mut body = json!({
             "model": model,
@@ -577,7 +744,10 @@ impl AnthropicMessagesClient {
             // hash. The blocks are a *slicing* of that one string, which is
             // why the segments are asserted to rejoin to it byte-exactly. A
             // target whose quote carries roles gets the same blocks split at
-            // role changes instead; see `lay_out`.
+            // role changes instead; see `lay_out`. One whose quote carries
+            // items also sends tool calls and results as tool blocks, built
+            // from items `segments()` proved render to their slices; see
+            // `lay_out_tool_blocks`.
             "messages": messages,
         });
         // **The client's tool definitions, verbatim but for the marker
@@ -909,6 +1079,7 @@ fn trim_base(base: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roundhouse_core::context::{ByteTokenizer, ContextAssembler};
     use roundhouse_core::control::{PresentedCredential, Secret};
 
     /// Three items, so there is a stable prefix *and* a new turn: the shape
@@ -936,6 +1107,7 @@ mod tests {
             prompt: prompt(),
             segment_boundaries: boundaries(),
             segment_roles: Vec::new(),
+            segment_items: Vec::new(),
             // No prior dispatch on these fixtures; the tests that need one set
             // it, the way they set tools.
             previous_marker: PreviousMarker::Unmarked,
@@ -1147,6 +1319,7 @@ mod tests {
     fn unroled(quote: &FrontierQuote) -> FrontierQuote {
         FrontierQuote {
             segment_roles: Vec::new(),
+            segment_items: Vec::new(),
             ..quote.clone()
         }
     }
@@ -1261,7 +1434,8 @@ mod tests {
     /// `tool_result` blocks it came back malformed 0 times, and hy4-flash
     /// never did in any layout. A green run of this test says a
     /// whole-message cache can hit. It says nothing about what a model does
-    /// with the text.
+    /// with the text. The `tool_blocks` layout sends those blocks; see
+    /// `a_tool_blocks_turn_is_a_message_prefix_of_the_next_turn`.
     #[test]
     fn a_per_role_turn_is_a_message_prefix_of_the_next_turn() {
         let turn1 = [
@@ -1481,6 +1655,552 @@ mod tests {
             );
             assert!(message["content"].is_array());
         }
+    }
+
+    fn said(role: Role, text: &str) -> Item {
+        Item {
+            role,
+            content: ItemContent::Text { text: text.into() },
+            response_id: None,
+        }
+    }
+
+    fn answered(call_id: &str, output: &str) -> Item {
+        Item {
+            role: Role::Tool,
+            content: ItemContent::ToolResult {
+                call_id: call_id.into(),
+                output: output.into(),
+            },
+            response_id: None,
+        }
+    }
+
+    /// A tool-blocks quote over `items`. Prompt and boundaries come from the
+    /// assembler the engine uses, so no offset is counted by hand.
+    fn tool_blocks(items: &[Item]) -> FrontierQuote {
+        let mut assembler = ContextAssembler::new(ByteTokenizer, 16);
+        for item in items {
+            assembler.push(item.clone());
+        }
+        let (prompt, segment_boundaries) = assembler.rendered_with_boundaries();
+        FrontierQuote {
+            prompt,
+            segment_boundaries,
+            segment_items: assembler.items().to_vec(),
+            ..quote(TurnCredential::Absent, SPOKEN)
+        }
+    }
+
+    /// The same log as the per-role layout sends it.
+    fn as_per_role(quote: &FrontierQuote) -> FrontierQuote {
+        FrontierQuote {
+            segment_roles: quote.segment_items.iter().map(|item| item.role).collect(),
+            segment_items: Vec::new(),
+            ..quote.clone()
+        }
+    }
+
+    /// Developer and user text, an answer, a call, its result, a new request.
+    fn grep_log() -> Vec<Item> {
+        vec![
+            said(Role::Developer, "prefer small diffs"),
+            said(Role::User, "fix the parser"),
+            said(Role::Assistant, "reading it"),
+            Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+            answered("call_1", "3 hits"),
+            said(Role::User, "and the tests"),
+        ]
+    }
+
+    fn block_types(body: &Value) -> Vec<String> {
+        flat_blocks(body)
+            .iter()
+            .map(|block| block["type"].as_str().expect("a typed block").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_tool_blocks_layout_sends_a_tool_call_and_its_result_as_real_blocks() {
+        let quote = tool_blocks(&grep_log());
+        let segments = quote.segments().expect("the assembler's own boundaries");
+        let body = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+
+        assert_eq!(
+            Value::Array(messages_without_markers(&body)),
+            json!([
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": segments[0] },
+                        { "type": "text", "text": segments[1] },
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": segments[2] },
+                        {
+                            "type": "tool_use",
+                            "id": "call_1",
+                            "name": "grep",
+                            "input": { "pattern": "lex" },
+                        },
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_1",
+                            "content": "3 hits",
+                            "is_error": false,
+                        },
+                        { "type": "text", "text": segments[5] },
+                    ],
+                },
+            ]),
+            "only the call and the result change form; every other block is \
+             its canonical slice, `<|role|>` tag included"
+        );
+        assert!(
+            body.get("system").is_none(),
+            "a developer item stays in place"
+        );
+    }
+
+    /// **A tool-blocks turn is a message prefix of the next turn**, the
+    /// property `a_per_role_turn_is_a_message_prefix_of_the_next_turn` pins
+    /// for the per-role layout. The tool blocks must keep it, or this layout
+    /// buys correct tool calls with the cache.
+    ///
+    /// Why this layout exists. Measured on Tencent TokenHub, model `hy4`,
+    /// 2026-11-29: one recorded request (5 messages, about 13,400 input
+    /// tokens, three earlier tool calls in the history) sent 30 times per
+    /// layout, streamed, default sampling. The answer held a malformed tool
+    /// call (input not a JSON object, a required key missing, a key the
+    /// schema does not name, or provider markup such as `<arg_key:...>`
+    /// inside the input) in 15 of 30 answers on `single`, in 24 of 30 on
+    /// `per_role`, and in 0 of 30 when the earlier tool calls and tool
+    /// results were sent as real `tool_use` and `tool_result` blocks and
+    /// every other block was left exactly as `per_role` sends it. The cache
+    /// still read: 13,184 tokens from the second request on, against 13,376
+    /// on `per_role`. `hy4-flash` wrote no malformed call in any layout (10
+    /// answers each). So the text form of an earlier tool call is what
+    /// breaks the next tool call on `hy4`, and replacing only those two
+    /// block kinds removes the fault.
+    #[test]
+    fn a_tool_blocks_turn_is_a_message_prefix_of_the_next_turn() {
+        let mut log = vec![
+            Item::system_text("you are a coding agent"),
+            said(Role::User, "fix the parser"),
+            Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+            answered("call_1", "3 hits"),
+        ];
+        let turn1 = tool_blocks(&log);
+        log.push(said(Role::Assistant, "found it in lexer.rs"));
+        log.push(Item::tool_call(
+            "call_2",
+            "edit",
+            r#"{"path":"lexer.rs","text":"fixed"}"#,
+        ));
+        log.push(answered("call_2", "ok"));
+        log.push(said(Role::User, "now add a test"));
+        let turn2 = tool_blocks(&log);
+
+        let first = AnthropicMessagesClient::body(&turn1, "hy4").unwrap();
+        let second = AnthropicMessagesClient::body(&turn2, "hy4").unwrap();
+        for body in [&first, &second] {
+            let types = block_types(body);
+            assert!(
+                types.iter().any(|kind| kind == "tool_use")
+                    && types.iter().any(|kind| kind == "tool_result"),
+                "the tool-blocks layout applied, so this is about it: {types:?}"
+            );
+        }
+        let (first, second) = (
+            messages_without_markers(&first),
+            messages_without_markers(&second),
+        );
+        assert!(
+            second.len() > first.len() && second[..first.len()] == first[..],
+            "turn 1's messages must be element-for-element a prefix of turn 2's, \
+             or a provider that caches whole messages reads nothing:\n\
+             turn 1: {first:#?}\nturn 2: {second:#?}"
+        );
+    }
+
+    /// **Markers ride the same flat index whatever the block's type.** The
+    /// ledger records one placement for both layouts, so a marker that moved
+    /// when its block became a `tool_use` or a `tool_result` would make the
+    /// record name a block the request did not mark.
+    #[test]
+    fn the_tool_blocks_layout_moves_no_cache_marker() {
+        // Calls at odd indices, each answered at the next. Twenty-six items
+        // put a `tool_result` at the penultimate index; twenty-five put a
+        // `tool_use` there; twenty-five plus an assistant answer and a user
+        // request put a plain text block there, in a body that still holds
+        // tool blocks. A previous marker 22 blocks back adds the reach-back.
+        let log = |len: usize, last_user: bool| -> Vec<Item> {
+            (0..len)
+                .map(|index| match index {
+                    0 => Item::system_text("you are a coding agent"),
+                    last if last_user && last == len - 1 => said(Role::User, "go on"),
+                    odd if odd % 2 == 1 => Item::tool_call(
+                        format!("call_{odd}"),
+                        "grep",
+                        format!(r#"{{"pattern":"p{odd}"}}"#),
+                    ),
+                    even => answered(&format!("call_{}", even - 1), "1 hit"),
+                })
+                .collect()
+        };
+        let mut text_penultimate = log(25, false);
+        text_penultimate.push(said(Role::Assistant, "found it"));
+        text_penultimate.push(said(Role::User, "go on"));
+        for (items, penultimate) in [
+            (log(26, true), "tool_result"),
+            (log(25, false), "tool_use"),
+            (text_penultimate, "text"),
+        ] {
+            let quote = FrontierQuote {
+                previous_marker: PreviousMarker::Block(items.len() - 22),
+                ..tool_blocks(&items)
+            };
+            let tool = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+            let single = AnthropicMessagesClient::body(&unroled(&quote), "hy4").unwrap();
+
+            let markers = |body: &Value| -> Vec<(usize, Value)> {
+                flat_blocks(body)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, block)| {
+                        block
+                            .get("cache_control")
+                            .cloned()
+                            .map(|marker| (index, marker))
+                    })
+                    .collect()
+            };
+            assert_eq!(markers(&single).len(), 2, "both markers are placed");
+            assert_eq!(markers(&tool), markers(&single));
+            let types = block_types(&tool);
+            assert_eq!(
+                types[items.len() - 2],
+                penultimate,
+                "the marked penultimate block keeps its type: {types:?}"
+            );
+            assert_eq!(
+                quote.marker_placement().unwrap(),
+                unroled(&quote).marker_placement().unwrap()
+            );
+        }
+    }
+
+    /// **A conversation the wire cannot carry as tool blocks goes out as the
+    /// per-role text, whole.** Never a mix: a call sent as a real block with
+    /// its result as text, or the reverse, is a pairing the API rejects.
+    #[test]
+    fn a_conversation_the_tool_blocks_layout_cannot_say_falls_back_to_text() {
+        let cases: Vec<(&str, Vec<Item>)> = vec![
+            (
+                "arguments that are not a JSON object",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("call_1", "grep", r#"["lex"]"#),
+                    answered("call_1", "3 hits"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            (
+                "an id with a character outside [A-Za-z0-9_-]",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("call.1", "grep", r#"{"pattern":"lex"}"#),
+                    answered("call.1", "3 hits"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            (
+                "an empty id",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("", "grep", r#"{"pattern":"lex"}"#),
+                    answered("", "3 hits"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            // The result is alone on purpose: with its call present, the
+            // unanswered-call rule would refuse the log and hide whether a
+            // result in an assistant message is refused by itself.
+            (
+                "a result in an assistant message",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item {
+                        role: Role::Assistant,
+                        ..answered("call_1", "3 hits")
+                    },
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            (
+                "two calls with the same id",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+                    Item::tool_call("call_1", "grep", r#"{"pattern":"parse"}"#),
+                    answered("call_1", "3 hits"),
+                    answered("call_1", "5 hits"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            (
+                "a call with no result",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+                    said(Role::User, "never mind"),
+                ],
+            ),
+            (
+                "a result with no call",
+                vec![
+                    said(Role::User, "fix it"),
+                    said(Role::Assistant, "on it"),
+                    answered("call_9", "3 hits"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+            (
+                "a result that is not first in its message",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+                    said(Role::User, "wait"),
+                    answered("call_1", "3 hits"),
+                ],
+            ),
+            (
+                "a call in a user message",
+                vec![
+                    said(Role::User, "fix it"),
+                    Item {
+                        role: Role::User,
+                        ..Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#)
+                    },
+                    said(Role::Assistant, "on it"),
+                    said(Role::User, "thanks"),
+                ],
+            ),
+        ];
+        for (case, items) in cases {
+            let quote = tool_blocks(&items);
+            let body = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+            let per_role = AnthropicMessagesClient::body(&as_per_role(&quote), "hy4").unwrap();
+            assert!(
+                message_shape(&per_role).len() > 1,
+                "{case}: the per-role layout applies to this log"
+            );
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                serde_json::to_string(&per_role).unwrap(),
+                "{case}: must fall back to the per-role body"
+            );
+        }
+
+        // An assistant end: the one-message body, as for the per-role layout.
+        let quote = tool_blocks(&[
+            said(Role::User, "fix it"),
+            Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+            answered("call_1", "3 hits"),
+            said(Role::Assistant, "done"),
+        ]);
+        let body = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+        assert_eq!(
+            serde_json::to_string(&body).unwrap(),
+            serde_json::to_string(&AnthropicMessagesClient::body(&unroled(&quote), "hy4").unwrap())
+                .unwrap()
+        );
+        assert_eq!(message_shape(&body), vec![("user".to_string(), 4)]);
+    }
+
+    /// **Items that do not render to the segments are refused, not guessed.**
+    /// The turn id and the block hashes were computed over the render, so a
+    /// block built from an item whose render differs would be a second
+    /// rendering the log never saw.
+    ///
+    /// Only the last segment may be longer than its item: the handoff note is
+    /// appended there. On any earlier segment the extra bytes of a tool item
+    /// would be dropped without a word, so an item that renders to only the
+    /// start of an earlier segment is refused too.
+    #[test]
+    fn items_that_do_not_render_to_the_segments_are_refused_not_guessed() {
+        let base = tool_blocks(&grep_log());
+        let mut short = base.segment_items.clone();
+        short.pop();
+        let mut long = base.segment_items.clone();
+        long.push(said(Role::User, "extra"));
+        let mut changed_call = base.segment_items.clone();
+        changed_call[3] = Item::tool_call("call_1", "grep", r#"{"pattern":"lexer"}"#);
+        let mut changed_last = base.segment_items.clone();
+        changed_last[5] = said(Role::User, "and the docs");
+        let mut earlier_prefix = base.segment_items.clone();
+        earlier_prefix[1] = said(Role::User, "fix the pars");
+
+        let mut cases: Vec<(&str, FrontierQuote)> = [
+            ("one item short", short),
+            ("one item too many", long),
+            ("a call whose render differs", changed_call),
+            ("a last item whose render differs", changed_last),
+            (
+                "an earlier item that renders to only the start of its segment",
+                earlier_prefix,
+            ),
+        ]
+        .into_iter()
+        .map(|(case, items)| {
+            (
+                case,
+                FrontierQuote {
+                    segment_items: items,
+                    ..base.clone()
+                },
+            )
+        })
+        .collect();
+        cases.push((
+            "roles and items both set",
+            FrontierQuote {
+                segment_roles: base.segment_items.iter().map(|item| item.role).collect(),
+                ..base.clone()
+            },
+        ));
+        for (case, quote) in cases {
+            let error = AnthropicMessagesClient::body(&quote, "hy4")
+                .expect_err(&format!("{case} must be refused"));
+            assert!(
+                matches!(error, FrontierError::MalformedQuote(_)),
+                "{case}: {error}"
+            );
+            assert!(
+                matches!(
+                    quote.marker_placement(),
+                    Err(FrontierError::MalformedQuote(_))
+                ),
+                "{case}: a request that is never sent has no placement to record"
+            );
+        }
+
+        // CONTROL: the matching items are accepted.
+        assert!(AnthropicMessagesClient::body(&base, "hy4").is_ok());
+    }
+
+    /// **A handoff note after a tool result is its own text block.** The
+    /// engine appends the note to the end of the prompt, so it lands in the
+    /// last segment. When that segment is a `tool_result` the note would be
+    /// lost unless it goes out beside it.
+    #[test]
+    fn a_handoff_note_after_a_tool_result_goes_out_as_its_own_text_block() {
+        let quote = tool_blocks(&[
+            said(Role::User, "fix it"),
+            Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+            answered("call_1", "3 hits"),
+        ]);
+        let rendered = quote.prompt.clone();
+        let quote = FrontierQuote {
+            prompt: roundhouse_core::validate::append_handoff_note(
+                rendered.clone(),
+                "the local model could not finish",
+            ),
+            ..quote
+        };
+        let note = &quote.prompt[rendered.len()..];
+        assert!(
+            !note.is_empty(),
+            "the fixture's premise: a note was appended"
+        );
+
+        let body = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+        let messages = messages_without_markers(&body);
+        assert_eq!(
+            messages.last().expect("messages")["content"],
+            json!([
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": "3 hits",
+                    "is_error": false,
+                },
+                { "type": "text", "text": note },
+            ]),
+            "the note must ride the last message, after the result"
+        );
+
+        // A text item last: the note stays inside its slice, as today.
+        let quote = tool_blocks(&[
+            said(Role::User, "fix it"),
+            Item::tool_call("call_1", "grep", r#"{"pattern":"lex"}"#),
+            answered("call_1", "3 hits"),
+            said(Role::User, "go on"),
+        ]);
+        let last_render = quote.segment_items[3].render();
+        let quote = FrontierQuote {
+            prompt: roundhouse_core::validate::append_handoff_note(
+                quote.prompt.clone(),
+                "the local model could not finish",
+            ),
+            ..quote
+        };
+        let body = AnthropicMessagesClient::body(&quote, "hy4").unwrap();
+        let last = flat_blocks(&body).last().cloned().expect("blocks");
+        assert_eq!(last["type"], "text");
+        let text = last["text"].as_str().expect("text");
+        assert!(text.starts_with(&last_render) && text.len() > last_render.len());
+        assert!(quote.prompt.ends_with(text));
+    }
+
+    /// The tool-blocks sibling of
+    /// `a_per_role_body_names_only_properties_the_request_schema_allows`.
+    #[test]
+    fn a_tool_blocks_body_names_only_properties_the_request_schema_allows() {
+        let pin = wire::pin::spec_pin();
+        let schema = &pin["vocabulary"]["create_message_params"];
+        let allowed = wire::pin::strings(&schema["properties"]);
+
+        let body = AnthropicMessagesClient::body(&tool_blocks(&grep_log()), "hy4").unwrap();
+        for field in body.as_object().expect("the body is an object").keys() {
+            assert!(
+                allowed.iter().any(|property| property == field),
+                "`{field}` is not a property of CreateMessageParams"
+            );
+        }
+        for required in wire::pin::strings(&schema["required"]) {
+            assert!(body.get(&required).is_some(), "`{required}` is required");
+        }
+
+        let messages = body["messages"].as_array().expect("messages");
+        for message in messages {
+            let keys: Vec<&String> = message.as_object().expect("a message").keys().collect();
+            assert_eq!(keys.len(), 2, "only role and content: {message}");
+            assert!(
+                ["user", "assistant"].contains(&message["role"].as_str().unwrap_or("")),
+                "{message}"
+            );
+        }
+        let types = block_types(&body);
+        for kind in &types {
+            assert!(
+                ["text", "tool_use", "tool_result"].contains(&kind.as_str()),
+                "`{kind}` is not a block this layout sends"
+            );
+        }
+        assert!(
+            types.iter().any(|kind| kind == "tool_use")
+                && types.iter().any(|kind| kind == "tool_result"),
+            "the tool-blocks layout applied: {types:?}"
+        );
     }
 
     /// **The client's tools ride out byte-for-byte, and only when it sent
