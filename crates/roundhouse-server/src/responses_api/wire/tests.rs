@@ -567,3 +567,55 @@ fn tool_items_canonicalize_to_the_call_and_its_result() {
         ]
     );
 }
+
+/// Standard OpenAI SDKs (including `@openai/agents` / WorkBuddy CLI) serialize
+/// user and system messages in the Responses API `EasyInputMessage` shorthand
+/// (`{"role": "user", "content": ...}` with `type` omitted). Canonicalizing
+/// those items must produce the exact same items and turn id as explicit
+/// `"type": "message"`, while items carrying neither `type` nor `role` stay
+/// refused.
+#[test]
+fn easy_input_messages_without_type_canonicalize_like_typed_messages() {
+    let easy = canonicalize(
+        "be brief",
+        &[
+            json!({ "role": "user", "content": "hello" }),
+            json!({
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "world" }],
+            }),
+            json!({ "role": "system", "content": "extra" }),
+        ],
+    )
+    .expect("EasyInputMessage without `type` must canonicalize");
+
+    let typed = canonicalize(
+        "be brief",
+        &[
+            json!({ "type": "message", "role": "user", "content": "hello" }),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "world" }],
+            }),
+            json!({ "type": "message", "role": "system", "content": "extra" }),
+        ],
+    )
+    .expect("typed messages canonicalize");
+
+    assert_eq!(easy, typed);
+    assert_eq!(turn_id_for(&easy), turn_id_for(&typed));
+
+    assert!(
+        canonicalize("", &[json!({ "content": "no type or role" })]).is_err(),
+        "an item with neither `type` nor `role` must stay refused"
+    );
+    assert!(
+        canonicalize(
+            "",
+            &[json!({ "type": 123, "role": "user", "content": "bad" })]
+        )
+        .is_err(),
+        "a non-string `type` must not fall back to message"
+    );
+}
