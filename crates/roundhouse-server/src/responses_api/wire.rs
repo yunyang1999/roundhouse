@@ -60,10 +60,14 @@ pub(super) fn canonicalize(instructions: &str, input: &[Value]) -> Result<Vec<It
 
 /// One input item, or `None` for one this model deliberately does not keep.
 fn canonical_item(value: &Value) -> Result<Option<Item>, ApiError> {
-    let kind = value
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unprocessable("every input item needs a `type`"))?;
+    let kind = match value.get("type") {
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| ApiError::unprocessable("every input item needs a `type`"))?,
+        // OpenAI Responses `EasyInputMessage` omits `type` and names a `role`.
+        None if value.get("role").is_some() => "message",
+        None => return Err(ApiError::unprocessable("every input item needs a `type`")),
+    };
 
     match kind {
         "message" => {
@@ -264,32 +268,49 @@ fn frame(name: &str, payload: Value) -> Event {
 pub(super) fn created_frame(response_id: &ResponseId) -> Event {
     frame(
         "response.created",
-        json!({ "type": "response.created", "response": { "id": response_id } }),
+        json!({
+            "type": "response.created",
+            "response": {
+                "id": response_id,
+                "status": "in_progress",
+                "output": [],
+            },
+        }),
     )
 }
 
-pub(super) fn item_added_frame(id: &str) -> Event {
+pub(super) fn item_added_frame(output_index: usize, id: &str) -> Event {
     frame(
         "response.output_item.added",
-        json!({ "type": "response.output_item.added", "item": message_item(id, "") }),
+        json!({
+            "type": "response.output_item.added",
+            "output_index": output_index,
+            "item": message_item(id, "", "in_progress"),
+        }),
     )
 }
 
-pub(super) fn delta_frame(id: &str, text: &str) -> Event {
+pub(super) fn delta_frame(output_index: usize, id: &str, text: &str) -> Event {
     frame(
         "response.output_text.delta",
         json!({
             "type": "response.output_text.delta",
+            "output_index": output_index,
+            "content_index": 0,
             "item_id": id,
             "delta": text,
         }),
     )
 }
 
-pub(super) fn item_done_frame(id: &str, text: &str) -> Event {
+pub(super) fn item_done_frame(output_index: usize, id: &str, text: &str) -> Event {
     frame(
         "response.output_item.done",
-        json!({ "type": "response.output_item.done", "item": message_item(id, text) }),
+        json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": message_item(id, text, "completed"),
+        }),
     )
 }
 
@@ -299,11 +320,12 @@ pub(super) fn item_done_frame(id: &str, text: &str) -> Event {
 /// because of how a client handles the difference: an item whose type it knows
 /// but whose shape it cannot parse is dropped in silence, so the turn arrives
 /// looking empty rather than looking wrong.
-fn message_item(id: &str, text: &str) -> Value {
+pub(super) fn message_item(id: &str, text: &str, status: &str) -> Value {
     json!({
         "type": "message",
         "role": "assistant",
         "id": id,
+        "status": status,
         "content": [{ "type": "output_text", "text": text }],
     })
 }
@@ -367,11 +389,17 @@ pub fn function_call_item(
 /// afterwards, and a consumer that acted on this frame's `arguments` would act
 /// on an empty object. The pinned parser turns this into `OutputItemAdded` and
 /// waits for the `done`.
-pub(super) fn call_added_frame(call_id: &str, name: &str, namespace: Option<&str>) -> Event {
+pub(super) fn call_added_frame(
+    output_index: usize,
+    call_id: &str,
+    name: &str,
+    namespace: Option<&str>,
+) -> Event {
     frame(
         "response.output_item.added",
         json!({
             "type": "response.output_item.added",
+            "output_index": output_index,
             "item": function_call_item(call_id, name, namespace, ""),
         }),
     )
@@ -386,11 +414,16 @@ pub(super) fn call_added_frame(call_id: &str, name: &str, namespace: Option<&str
 /// because the log holds the call whole: the dispatch decoder already
 /// reassembled it, and re-splitting it here would invent boundaries no upstream
 /// chose.
-pub(super) fn call_arguments_delta_frame(call_id: &str, arguments: &str) -> Event {
+pub(super) fn call_arguments_delta_frame(
+    output_index: usize,
+    call_id: &str,
+    arguments: &str,
+) -> Event {
     frame(
         "response.function_call_arguments.delta",
         json!({
             "type": "response.function_call_arguments.delta",
+            "output_index": output_index,
             "item_id": call_id,
             "call_id": call_id,
             "delta": arguments,
@@ -404,6 +437,7 @@ pub(super) fn call_arguments_delta_frame(call_id: &str, arguments: &str) -> Even
 /// an item it cannot parse is dropped with a `debug!` and no error, so a turn
 /// whose call was malformed arrives looking like a turn that called nothing.
 pub(super) fn call_done_frame(
+    output_index: usize,
     call_id: &str,
     name: &str,
     namespace: Option<&str>,
@@ -413,6 +447,7 @@ pub(super) fn call_done_frame(
         "response.output_item.done",
         json!({
             "type": "response.output_item.done",
+            "output_index": output_index,
             "item": function_call_item(call_id, name, namespace, arguments),
         }),
     )
@@ -440,13 +475,15 @@ pub(super) fn call_done_frame(
 /// `reasoning_tokens` rides in `output_tokens_details` for the same reason it
 /// is stored that way: it is a component of `output_tokens`, not an addition
 /// to it, so a client that checks the details against the total still balances.
-pub(super) fn completed_frame(response_id: &ResponseId, usage: &Usage) -> Event {
+pub(super) fn completed_frame(response_id: &ResponseId, output: &[Value], usage: &Usage) -> Event {
     frame(
         "response.completed",
         json!({
             "type": "response.completed",
             "response": {
                 "id": response_id,
+                "status": "completed",
+                "output": output,
                 "usage": completed_usage(usage),
             },
         }),
@@ -484,13 +521,19 @@ fn completed_usage(usage: &Usage) -> Value {
 /// [`IncompleteReason::PolicyRefused`] — a refusal is not a truncated answer,
 /// and its caller renders it as `response.failed` instead. That is the only
 /// translation on this surface, and it is spelled out at the call site.
-pub(super) fn incomplete_frame(response_id: &ResponseId, reason: &IncompleteReason) -> Event {
+pub(super) fn incomplete_frame(
+    response_id: &ResponseId,
+    output: &[Value],
+    reason: &IncompleteReason,
+) -> Event {
     frame(
         "response.incomplete",
         json!({
             "type": "response.incomplete",
             "response": {
                 "id": response_id,
+                "status": "incomplete",
+                "output": output,
                 "incomplete_details": { "reason": reason },
             },
         }),

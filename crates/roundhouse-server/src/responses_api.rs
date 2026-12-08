@@ -76,8 +76,8 @@ use crate::prefix_admission::{Admitted, bind_prefix};
 pub mod wire;
 use wire::{
     call_added_frame, call_arguments_delta_frame, call_done_frame, canonicalize, completed_frame,
-    created_frame, delta_frame, failed_frame, incomplete_frame, item_added_frame, item_done_frame,
-    message_item_id,
+    created_frame, delta_frame, failed_frame, function_call_item, incomplete_frame,
+    item_added_frame, item_done_frame, message_item, message_item_id,
 };
 
 /// What a committed item becomes on this wire, if anything.
@@ -462,6 +462,8 @@ where
         item_open: false,
         text: String::new(),
         message_index: 0,
+        output_index: 0,
+        completed_output: Vec::new(),
         phase: Phase::Tailing,
     };
 
@@ -652,6 +654,10 @@ struct ResponsesFollower<S: SessionStore, T: Tokenizer + Clone> {
     /// How many message items this response has closed, which is what names the
     /// next one. See [`message_item_id`].
     message_index: usize,
+    /// Zero-based position of the next output item on the Responses SSE wire.
+    output_index: usize,
+    /// Completed output items in emission order, reported on `response.completed`.
+    completed_output: Vec<Value>,
     phase: Phase,
 }
 
@@ -889,12 +895,14 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
                 // to go, and clients treat that as a protocol violation rather
                 // than as something to recover from.
                 let id = message_item_id(self.message_index);
+                let output_index = self.output_index;
                 if !self.item_open {
                     self.item_open = true;
-                    self.queued.push_back(item_added_frame(&id));
+                    self.queued.push_back(item_added_frame(output_index, &id));
                 }
                 self.text.push_str(text);
-                self.queued.push_back(delta_frame(&id, text));
+                self.queued
+                    .push_back(delta_frame(output_index, &id, text));
                 Step::Continue
             }
             SessionEventKind::ResponseCompleted {
@@ -908,7 +916,9 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
                 // bug — and if the batch ever did arrive out of order, falling
                 // back to what the log booked is the answer that still balances.
                 let usage = self.context_contribution.as_ref().unwrap_or(usage);
-                self.queued.push_back(completed_frame(response_id, usage));
+                let output = std::mem::take(&mut self.completed_output);
+                self.queued
+                    .push_back(completed_frame(response_id, &output, usage));
                 Step::End
             }
             // A refusal is not a truncated answer. This dialect has two
@@ -958,7 +968,10 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
                 usage: _,
                 ..
             } => {
-                self.queued.push_back(incomplete_frame(response_id, reason));
+                self.close_message_item();
+                let output = std::mem::take(&mut self.completed_output);
+                self.queued
+                    .push_back(incomplete_frame(response_id, &output, reason));
                 Step::End
             }
             // An answer this response produced at the interjection seam, which
@@ -1010,9 +1023,14 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
                         // a later message item of the same response cannot be
                         // handed the same one.
                         self.message_index += 1;
+                        let output_index = self.output_index;
+                        self.output_index += 1;
                         self.context_contribution = Some(contribution);
-                        self.queued.push_back(item_added_frame(&id));
-                        self.queued.push_back(item_done_frame(&id, text));
+                        self.completed_output
+                            .push(message_item(&id, text, "completed"));
+                        self.queued.push_back(item_added_frame(output_index, &id));
+                        self.queued
+                            .push_back(item_done_frame(output_index, &id, text));
                     }
                     // **A dispatched turn's own call, and deliberately no
                     // context substitution.** The seam answer above replaces the
@@ -1047,12 +1065,16 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
                         namespace,
                         arguments,
                     }) => {
-                        let call = [
-                            call_added_frame(call_id, name, namespace),
-                            call_arguments_delta_frame(call_id, arguments),
-                            call_done_frame(call_id, name, namespace, arguments),
-                        ];
                         self.close_message_item();
+                        let output_index = self.output_index;
+                        self.output_index += 1;
+                        self.completed_output
+                            .push(function_call_item(call_id, name, namespace, arguments));
+                        let call = [
+                            call_added_frame(output_index, call_id, name, namespace),
+                            call_arguments_delta_frame(output_index, call_id, arguments),
+                            call_done_frame(output_index, call_id, name, namespace, arguments),
+                        ];
                         self.queued.extend(call);
                     }
                     None => {}
@@ -1094,7 +1116,12 @@ impl<S: SessionStore, T: Tokenizer + Clone + Send + Sync + 'static> ResponsesFol
         let text = std::mem::take(&mut self.text);
         self.item_open = false;
         self.message_index += 1;
-        self.queued.push_back(item_done_frame(&id, &text));
+        let output_index = self.output_index;
+        self.output_index += 1;
+        self.completed_output
+            .push(message_item(&id, &text, "completed"));
+        self.queued
+            .push_back(item_done_frame(output_index, &id, &text));
     }
 
     /// End a stream whose turn is gone but whose response never terminated.
