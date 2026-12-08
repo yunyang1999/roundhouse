@@ -733,7 +733,7 @@ impl AnthropicMessagesClient {
             // one field until M11.1's F1, and reading the estimate here capped
             // every answer at the 256 tokens the *pricing* default happened to
             // be.
-            "max_tokens": quote.output_token_cap.unwrap_or(DEFAULT_MAX_TOKENS),
+            "max_tokens": quote.output_token_cap.unwrap_or_else(Self::default_max_tokens),
             "stream": true,
             // **One user message, several blocks, by default.** Structural
             // parity with the Responses client, which also wraps the whole
@@ -784,8 +784,32 @@ impl AnthropicMessagesClient {
         if let Some(tool_choice) = tool_choice {
             body["tool_choice"] = tool_choice;
         }
+        if Self::thinking_disabled_for(model) {
+            body["thinking"] = json!({ "type": "disabled" });
+        }
         quote.wire_protocol.enforce_usage_reporting(&mut body);
         Ok(body)
+    }
+
+    fn default_max_tokens() -> u32 {
+        std::env::var("ROUNDHOUSE_DEFAULT_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+    }
+
+    fn thinking_disabled_in(model: &str, list: &str) -> bool {
+        list.split(',').any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty() && trimmed == model
+        })
+    }
+
+    fn thinking_disabled_for(model: &str) -> bool {
+        std::env::var("ROUNDHOUSE_DISABLE_THINKING_MODELS")
+            .map(|list| Self::thinking_disabled_in(model, &list))
+            .unwrap_or(false)
     }
 
     /// The headers, the base URL and the HTTP client this credential implies.
@@ -3424,5 +3448,25 @@ mod tests {
             "block 4 was never written by the history above; the following quote \
              must not reach back for a cache entry that does not exist"
         );
+    }
+
+    #[test]
+    fn thinking_disabled_list_matches_exact_comma_separated_model_ids() {
+        assert!(AnthropicMessagesClient::thinking_disabled_in(
+            "hy4-flash",
+            "hy4-flash"
+        ));
+        assert!(AnthropicMessagesClient::thinking_disabled_in(
+            "hy4-flash",
+            "other, hy4-flash ,another"
+        ));
+        assert!(!AnthropicMessagesClient::thinking_disabled_in(
+            "hy4",
+            "hy4-flash"
+        ));
+        assert!(!AnthropicMessagesClient::thinking_disabled_in(
+            "hy4-flash",
+            ""
+        ));
     }
 }
